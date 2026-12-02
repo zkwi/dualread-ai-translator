@@ -9,7 +9,7 @@
     "message": "ローカル翻訳キャッシュをすべて削除しますか？"
   },
   "confirmResetAll": {
-    "message": "すべての設定を初期値に戻しますか？"
+    "message": "すべての設定を初期値に戻しますか？現在の設定は上書きされ、API Key も消去されます。"
   },
   "confirmResetPrompt": {
     "message": "既定の翻訳プロンプトに戻しますか？"
@@ -202,6 +202,9 @@
   },
   "messageApiTestSuccess": {
     "message": "API は利用できます。テスト訳文：$1"
+  },
+  "messageApiUrlInvalid": {
+    "message": "API URL は http:// または https:// で始まる必要があります。"
   },
   "messageAutoSaveFailed": {
     "message": "自動保存に失敗しました：$1"
@@ -969,7 +972,7 @@
     "message": "$1・$2"
   },
   "testButtonMissingTitle": {
-    "message": "必須項目が未入力です。"
+    "message": "先に $1 を入力してください。"
   },
   "thinkingHintAuto": {
     "message": "有効のままにすることを強く推奨します。API テスト時に対応する思考制御パラメータを自動検出します。"
@@ -1080,15 +1083,15 @@
     "message": "ブラウザに合わせる"
   },
   "uiLanguageEn": {
-    "message": "英語"
+    "message": "English"
   },
   "uiLanguageJa": {
     "message": "日本語"
   },
   "uiLanguageZhCn": {
-    "message": "簡体字中国語"
+    "message": "简体中文 (簡体字中国語)"
   },
   "uiLanguageZhTw": {
-    "message": "繁体字中国語"
+    "message": "繁體中文 (繁体字中国語)"
   }
 }

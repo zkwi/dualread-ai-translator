@@ -57,6 +57,9 @@ const actionButtons = {
 let autoSaveTimer = null;
 let optionActionRunning = false;
 let hasLoadedSettings = false;
+let hasUnsavedChanges = false;
+const dirtyFields = new Set();
+let formRevision = 0;
 let apiTestPassed = false;
 let apiTestError = "";
 let apiTestRunning = false;
@@ -66,6 +69,7 @@ let thinkingStrategyDetectionKey = "";
 
 loadSettings().catch(handleLoadSettingsError);
 setupAutoSave();
+setupStorageSync();
 setupExitSave();
 setupConnectionShortcuts();
 
@@ -76,7 +80,9 @@ actionButtons.reset.addEventListener("click", async () => {
 
   clearPendingAutoSave();
   await runOptionAction(async () => {
+    const savedRevision = formRevision;
     await chrome.storage.local.set(DEFAULT_SETTINGS);
+    clearFormDirty(savedRevision);
     await applyUiLanguage(DEFAULT_SETTINGS.uiLanguage);
     fillForm(DEFAULT_SETTINGS);
     showMessage(t("messageResetAllDone", [], "已恢复全部默认设置。"));
@@ -91,6 +97,7 @@ actionButtons.resetPrompt.addEventListener("click", () => {
   if (!confirmDestructiveAction(t("confirmResetPrompt", [], "恢复默认提示词会覆盖当前自定义提示词。确定继续吗？"))) return;
 
   fields.translationPrompt.value = DEFAULT_SETTINGS.translationPrompt;
+  markFormDirty("translationPrompt");
   saveSettingsSoon();
   showMessage(t("messagePromptResetSaving", [], "已恢复默认提示词，正在自动保存..."), false, "saving");
 });
@@ -102,6 +109,7 @@ actionButtons.toggleApiKey.addEventListener("click", () => {
   actionButtons.toggleApiKey.title = shouldShow ? t("hideApiKey", [], "隐藏 API Key") : t("showApiKey", [], "显示 API Key");
 });
 fields.provider.addEventListener("change", () => {
+  markFormDirty(["provider", "apiUrl", "model", "disableThinking", "thinkingStrategy"]);
   markApiTestDirty();
   applyProviderPreset(fields.provider.value);
   revealCustomEndpoint(fields.provider.value);
@@ -113,7 +121,7 @@ function setupConnectionShortcuts() {
   [fields.apiUrl, fields.apiKey, fields.model].forEach((field) => {
     field.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" || event.isComposing) return;
-      if (optionActionRunning || getMissingConnectionFields().length > 0) return;
+      if (optionActionRunning || getMissingConnectionFields().length > 0 || hasInvalidApiUrl()) return;
 
       event.preventDefault();
       testApi();
@@ -174,7 +182,7 @@ function fillForm(settings) {
   setSelectValue(fields.sourceLanguage, settings.sourceLanguage || DEFAULT_SETTINGS.sourceLanguage);
   setSelectValue(fields.targetLanguage, settings.targetLanguage || DEFAULT_SETTINGS.targetLanguage);
   fields.translationPrompt.value = settings.translationPrompt || DEFAULT_SETTINGS.translationPrompt;
-  fields.maxConcurrentBatches.value = settings.maxConcurrentBatches || DEFAULT_SETTINGS.maxConcurrentBatches;
+  fields.maxConcurrentBatches.value = String(normalizeMaxConcurrentBatches(settings.maxConcurrentBatches));
   fields.disableThinking.checked = settings.disableThinking === true;
   setSelectValue(fields.thinkingStrategy, settings.thinkingStrategy || DEFAULT_SETTINGS.thinkingStrategy);
   fields.autoTranslate.checked = settings.autoTranslate === true;
@@ -191,9 +199,14 @@ function setupAutoSave() {
     if (field === fields.provider) continue;
     if (field.type === "checkbox") {
       field.addEventListener("change", async () => {
+        markFormDirty(name);
         if (isConnectionField(name)) markApiTestDirty();
-        if (isUiLanguageField(name)) await applyUiLanguage(field.value);
-        if (isLanguageField(name)) updateLanguageStatus();
+        if (isUiLanguageField(name)) {
+          await applyUiLanguage(field.value);
+          updateLanguageStatus();
+        } else if (isLanguageField(name)) {
+          updateLanguageStatus();
+        }
         updateHelperText();
         updateSetupStatus();
         updateActionAvailability();
@@ -201,6 +214,7 @@ function setupAutoSave() {
       });
     } else {
       field.addEventListener("input", () => {
+        markFormDirty(name);
         if (isConnectionField(name)) markApiTestDirty();
         if (isLanguageField(name)) updateLanguageStatus();
         updateHelperText();
@@ -209,15 +223,124 @@ function setupAutoSave() {
         scheduleAutoSave();
       });
       field.addEventListener("change", async () => {
+        if (name === "maxConcurrentBatches") {
+          fields.maxConcurrentBatches.value = String(normalizeMaxConcurrentBatches(fields.maxConcurrentBatches.value));
+        }
+        markFormDirty(name);
         if (isConnectionField(name)) markApiTestDirty();
-        if (isUiLanguageField(name)) await applyUiLanguage(field.value);
-        if (isLanguageField(name)) updateLanguageStatus();
+        if (isUiLanguageField(name)) {
+          await applyUiLanguage(field.value);
+          updateLanguageStatus();
+        } else if (isLanguageField(name)) {
+          updateLanguageStatus();
+        }
         updateHelperText();
         updateSetupStatus();
         updateActionAvailability();
         saveSettingsSoon();
       });
     }
+  }
+}
+
+function markFormDirty(fieldNames = []) {
+  if (!hasLoadedSettings) return;
+  hasUnsavedChanges = true;
+  formRevision += 1;
+  const names = Array.isArray(fieldNames) ? fieldNames : [fieldNames];
+  names.filter(Boolean).forEach((name) => dirtyFields.add(name));
+}
+
+function clearFormDirty(savedRevision) {
+  if (savedRevision !== formRevision) return;
+  hasUnsavedChanges = false;
+  dirtyFields.clear();
+}
+
+function setupStorageSync() {
+  chrome.storage?.onChanged?.addListener?.((changes, areaName) => {
+    if (areaName !== "local" || !hasLoadedSettings) return;
+    applyExternalStorageChanges(changes).catch(() => {});
+  });
+}
+
+async function applyExternalStorageChanges(changes) {
+  let uiLanguageChanged = false;
+  let languageChanged = false;
+  let connectionChanged = false;
+  let helperChanged = false;
+
+  if (Object.prototype.hasOwnProperty.call(changes, "detectedThinkingStrategy")) {
+    const next = changes.detectedThinkingStrategy.newValue || "";
+    if (detectedThinkingStrategy !== next) {
+      detectedThinkingStrategy = next;
+      helperChanged = true;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(changes, "thinkingStrategyDetectionKey")) {
+    const next = changes.thinkingStrategyDetectionKey.newValue || "";
+    if (thinkingStrategyDetectionKey !== next) {
+      thinkingStrategyDetectionKey = next;
+      helperChanged = true;
+    }
+  }
+
+  for (const [name, field] of Object.entries(fields)) {
+    if (!Object.prototype.hasOwnProperty.call(changes, name)) continue;
+    if (dirtyFields.has(name)) continue;
+
+    const rawNext = changes[name].newValue;
+    let changed = false;
+
+    if (field.type === "checkbox") {
+      const nextChecked = rawNext === true;
+      if (field.checked !== nextChecked) {
+        field.checked = nextChecked;
+        changed = true;
+      }
+    } else if (field.tagName === "SELECT") {
+      const nextValue = String(rawNext || DEFAULT_SETTINGS[name] || "");
+      if (field.value !== nextValue) {
+        setSelectValue(field, nextValue);
+        changed = true;
+      }
+    } else if (name === "maxConcurrentBatches") {
+      const nextValue = String(normalizeMaxConcurrentBatches(rawNext));
+      if (field.value !== nextValue) {
+        field.value = nextValue;
+        changed = true;
+      }
+    } else {
+      const fallback = name === "apiKey" ? "" : (DEFAULT_SETTINGS[name] || "");
+      const nextValue = rawNext === undefined || rawNext === null ? fallback : String(rawNext);
+      if (field.value !== nextValue) {
+        field.value = nextValue;
+        changed = true;
+      }
+    }
+
+    if (!changed) continue;
+    if (name === "provider") {
+      revealCustomEndpoint(field.value);
+      connectionChanged = true;
+    }
+    if (isConnectionField(name)) connectionChanged = true;
+    if (isUiLanguageField(name)) uiLanguageChanged = true;
+    if (isLanguageField(name)) languageChanged = true;
+    helperChanged = true;
+  }
+
+  if (uiLanguageChanged) {
+    await applyUiLanguage(fields.uiLanguage.value);
+    languageChanged = true;
+  }
+  if (connectionChanged) markApiTestDirty();
+  if (languageChanged) updateLanguageStatus();
+  if (helperChanged || uiLanguageChanged || connectionChanged) {
+    updateHelperText();
+    updateSetupStatus();
+    updateActionAvailability();
   }
 }
 
@@ -263,14 +386,20 @@ async function autoSaveSettings() {
     return;
   }
 
+  const savedRevision = formRevision;
   const settings = readFormSettings();
   if (!settings.apiUrl || !settings.model) {
     showMessage(t("messageAutoSaveMissing", [], "API 地址和模型名称不能为空，暂未自动保存。"), true);
     return;
   }
+  if (!isSupportedApiUrl(settings.apiUrl)) {
+    showMessage(t("messageApiUrlInvalid", [], "API 地址必须以 http:// 或 https:// 开头。"), true);
+    return;
+  }
 
   try {
     await chrome.storage.local.set(settings);
+    clearFormDirty(savedRevision);
     showMessage(t("messageAutoSaved", [], "已自动保存。"));
   } catch (error) {
     showMessage(t("messageAutoSaveFailed", [error.message], `自动保存失败：${error.message}`), true);
@@ -278,14 +407,16 @@ async function autoSaveSettings() {
 }
 
 function saveSettingsBeforeExit() {
-  if (!hasLoadedSettings || optionActionRunning) return;
+  if (!hasLoadedSettings || optionActionRunning || !hasUnsavedChanges) return;
   clearPendingAutoSave();
 
   const settings = readFormSettings();
-  if (!settings.apiUrl || !settings.model) return;
+  if (!settings.apiUrl || !settings.model || !isSupportedApiUrl(settings.apiUrl)) return;
 
   // 离开设置页时补一次写入，避免刚填完就切走导致自动保存来不及落盘。
   chrome.storage.local.set(settings).catch(() => {});
+  hasUnsavedChanges = false;
+  dirtyFields.clear();
 }
 
 function clearPendingAutoSave() {
@@ -302,6 +433,7 @@ async function testApi() {
 
   try {
     await runOptionAction(async () => {
+      const savedRevision = formRevision;
       const settings = readFormSettings();
 
       if (!settings.apiUrl || !settings.model || !settings.apiKey) {
@@ -313,12 +445,22 @@ async function testApi() {
         return;
       }
 
+      if (!isSupportedApiUrl(settings.apiUrl)) {
+        apiTestPassed = false;
+        apiTestError = t("messageApiUrlInvalid", [], "API 地址必须以 http:// 或 https:// 开头。");
+        apiTestRunning = false;
+        updateSetupStatus();
+        showMessage(apiTestError, true, "testing");
+        return;
+      }
+
       apiTestPassed = false;
       apiTestError = "";
       apiTestRunning = true;
       updateSetupStatus();
       showMessage(t("messageTestingApi", [], "正在测试 API..."), false, "testing");
       await chrome.storage.local.set(settings);
+      clearFormDirty(savedRevision);
       if (testRevision !== connectionRevision) return;
 
       const response = await chrome.runtime.sendMessage({
@@ -356,9 +498,14 @@ async function testApi() {
       apiTestError = "";
       updateSetupStatus();
       const compactText = compactStatusText(response.text || "");
-      showMessage(response.fallback
-        ? t("messageApiTestFallback", [compactText], `API 可用，但不支持流式输出，将使用非流式翻译。测试译文：${compactText}`)
-        : t("messageApiTestSuccess", [compactText], `API 可用，测试译文：${compactText}`));
+      showMessage(
+        response.fallback
+          ? t("messageApiTestFallback", [compactText], `API 可用，但不支持流式输出，将使用非流式翻译。测试译文：${compactText}`)
+          : t("messageApiTestSuccess", [compactText], `API 可用，测试译文：${compactText}`),
+        false,
+        "",
+        { expand: response.fallback === true }
+      );
     });
   } finally {
     actionButtons.test.textContent = t("optionsTestApi", [], "测试 API");
@@ -393,7 +540,7 @@ function readFormSettings() {
     sourceLanguage: fields.sourceLanguage.value.trim() || DEFAULT_SETTINGS.sourceLanguage,
     targetLanguage: fields.targetLanguage.value.trim() || DEFAULT_SETTINGS.targetLanguage,
     translationPrompt: fields.translationPrompt.value.trim() || DEFAULT_SETTINGS.translationPrompt,
-    maxConcurrentBatches: Math.max(1, Math.min(3, Number(fields.maxConcurrentBatches.value) || DEFAULT_SETTINGS.maxConcurrentBatches)),
+    maxConcurrentBatches: normalizeMaxConcurrentBatches(fields.maxConcurrentBatches.value),
     disableThinking: fields.disableThinking.checked,
     thinkingStrategy: globalThis.LLMTranslatorShared.normalizeThinkingStrategy(fields.thinkingStrategy.value),
     autoTranslate: fields.autoTranslate.checked,
@@ -403,10 +550,37 @@ function readFormSettings() {
   return settings;
 }
 
-function showMessage(text, isError = false, state = "") {
+function normalizeMaxConcurrentBatches(rawValue) {
+  const text = String(rawValue ?? "").trim();
+  if (!text) return DEFAULT_SETTINGS.maxConcurrentBatches;
+  const parsed = Number(text);
+  if (!Number.isFinite(parsed)) return DEFAULT_SETTINGS.maxConcurrentBatches;
+  return globalThis.LLMTranslatorShared.normalizeCostSettings({
+    maxConcurrentBatches: parsed
+  }).maxConcurrentBatches;
+}
+
+function isSupportedApiUrl(apiUrl) {
+  const trimmed = String(apiUrl || "").trim();
+  if (!trimmed) return false;
+  try {
+    const url = new URL(trimmed);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch (error) {
+    return false;
+  }
+}
+
+function hasInvalidApiUrl() {
+  const raw = String(fields.apiUrl.value || "").trim();
+  return raw.length > 0 && !isSupportedApiUrl(raw);
+}
+
+function showMessage(text, isError = false, state = "", options = {}) {
   messageEl.textContent = text;
-  messageEl.title = text.length > 160 ? text : "";
+  messageEl.title = text || "";
   messageEl.classList.toggle("is-error", isError);
+  messageEl.classList.toggle("is-expanded", Boolean(isError || options.expand));
   updateSaveState(isError ? getErrorStateText(state) : getSaveStateText(state), isError ? "error" : state);
   updateActionAvailability();
 }
@@ -454,7 +628,7 @@ function applyProviderPreset(provider) {
 
 function revealCustomEndpoint(provider) {
   if (!customEndpointFieldsEl) return;
-  customEndpointFieldsEl.hidden = provider !== "custom";
+  customEndpointFieldsEl.hidden = provider !== "custom" && provider !== "local";
 }
 
 async function applyUiLanguage(uiLanguage) {
@@ -482,11 +656,20 @@ function updateSetupStatus() {
   if (!setupStatusEl) return;
 
   const missing = getMissingConnectionFields();
+  const invalidUrl = hasInvalidApiUrl();
+  fields.apiUrl?.setAttribute("aria-invalid", invalidUrl ? "true" : "false");
   setupStatusEl.className = "setup-status";
 
   if (missing.length > 0) {
     setupStatusEl.classList.add("is-incomplete");
     setupStatusEl.querySelector("strong").textContent = t("setupMissingTitle", [joinList(missing)], `还差 ${missing.join("、")}`);
+    setupStatusEl.querySelector("span").textContent = t("setupMissingText", [], "补齐后会自动保存，然后点击“测试 API”。");
+    return;
+  }
+
+  if (invalidUrl) {
+    setupStatusEl.classList.add("is-incomplete");
+    setupStatusEl.querySelector("strong").textContent = t("messageApiUrlInvalid", [], "API 地址必须以 http:// 或 https:// 开头。");
     setupStatusEl.querySelector("span").textContent = t("setupMissingText", [], "补齐后会自动保存，然后点击“测试 API”。");
     return;
   }
@@ -706,7 +889,13 @@ function setActionButtonsDisabled(disabled) {
 function updateActionAvailability() {
   if (!actionButtons.test) return;
   const missing = getMissingConnectionFields();
-  const canTest = missing.length === 0 && !optionActionRunning;
+  const invalidUrl = hasInvalidApiUrl();
+  fields.apiUrl?.setAttribute("aria-invalid", invalidUrl ? "true" : "false");
+  const canTest = missing.length === 0 && !invalidUrl && !optionActionRunning;
   actionButtons.test.disabled = !canTest;
-  actionButtons.test.title = canTest ? "" : t("testButtonMissingTitle", [joinList(missing) || t("fieldRequiredConfig", [], "必要配置")], `请先填写 ${missing.join("、") || "必要配置"}。`);
+  actionButtons.test.title = canTest
+    ? ""
+    : (invalidUrl
+      ? t("messageApiUrlInvalid", [], "API 地址必须以 http:// 或 https:// 开头。")
+      : t("testButtonMissingTitle", [joinList(missing) || t("fieldRequiredConfig", [], "必要配置")], `请先填写 ${missing.join("、") || "必要配置"}。`));
 }

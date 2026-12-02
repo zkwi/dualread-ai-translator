@@ -203,6 +203,9 @@
   "messageApiTestSuccess": {
     "message": "API 可用，测试译文：$1"
   },
+  "messageApiUrlInvalid": {
+    "message": "API 地址必须以 http:// 或 https:// 开头。"
+  },
   "messageAutoSaveFailed": {
     "message": "自动保存失败：$1"
   },
@@ -255,7 +258,7 @@
     "message": "Chat Completions API 地址"
   },
   "optionsApiUrlHelp": {
-    "message": "选择自定义服务商时需要填写；内置服务商会自动配置。"
+    "message": "选择本地兼容服务或自定义服务商时需要填写；其他内置服务商会自动配置。"
   },
   "optionsAutoSave": {
     "message": "自动保存"
@@ -399,7 +402,7 @@
     "message": "打开外文网页时自动翻译"
   },
   "popupAutoUnconfiguredHint": {
-    "message": "点击上方“设置”完成 API 配置后再翻译。"
+    "message": "点击上方“去设置”完成 API 配置后再翻译。"
   },
   "popupAutoUnconfiguredStatus": {
     "message": "自动翻译未启动：请先在设置页填写 API Key 和模型名称。"
@@ -633,7 +636,7 @@
     "message": "当前屏附近"
   },
   "scopeWholePageBudget": {
-    "message": "scopeWholePageBudget"
+    "message": "整页预算内"
   },
   "selectionCardAria": {
     "message": "选中文本翻译"
@@ -969,7 +972,7 @@
     "message": "$1 · $2"
   },
   "testButtonMissingTitle": {
-    "message": "必要配置"
+    "message": "请先填写 $1。"
   },
   "thinkingHintAuto": {
     "message": "强烈建议保持开启；测试 API 时会自动探测可用的关闭思考参数。"

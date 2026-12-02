@@ -21,6 +21,8 @@ const thinkingSummaryEl = document.getElementById("thinkingSummary");
 const displayModeButtons = Array.from(document.querySelectorAll("[data-display-mode]"));
 const autoTranslateRow = autoTranslateToggle.closest(".switch-row");
 
+const STATS_POLL_INTERVAL_MS = 1000;
+
 let currentTab = null;
 let active = false;
 let translationVisible = true;
@@ -28,6 +30,16 @@ let latestStats = {};
 let latestNotice = null;
 let settings = null;
 let busy = false;
+let statsPollTimer = null;
+let statsPollInFlight = false;
+let actionEpoch = 0;
+
+window.addEventListener("pagehide", stopStatsPolling);
+window.addEventListener("unload", stopStatsPolling);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") stopStatsPolling();
+  else syncStatsPolling();
+});
 
 init();
 
@@ -37,7 +49,7 @@ async function init() {
     currentTab = tab;
 
     if (!tab?.id) {
-      setStatus(t("popupStatusNoTab", [], "没有找到当前标签页。"));
+      setStatus(t("popupStatusNoTab", [], "没有找到当前标签页。"), { isError: true });
       setStateBadge(t("popupBadgeUnavailable", [], "不可用"), "warning");
       setActionHint(t("popupLoadFailedHint", [], "可以打开设置检查配置，或重新加载扩展后再试。"));
       disablePopupControls();
@@ -48,7 +60,7 @@ async function init() {
     await refreshStats();
     render();
   } catch (error) {
-    setStatus(formatPopupError(error));
+    setStatus(formatPopupError(error), { isError: true });
     setStateBadge(t("popupBadgeUnavailable", [], "不可用"), "warning");
     setActionHint(t("popupLoadFailedHint", [], "可以打开设置检查配置，或重新加载扩展后再试。"));
     disablePopupControls();
@@ -63,7 +75,7 @@ toggleBtn.addEventListener("click", async () => {
     });
 
     if (!response.ok) {
-      setStatus(response.error || t("popupStatusActionFailed", [], "操作失败。"));
+      setStatus(response.error || t("popupStatusActionFailed", [], "操作失败。"), { isError: true });
       return;
     }
 
@@ -91,7 +103,7 @@ scanBtn.addEventListener("click", async () => {
     });
 
     if (!response.ok) {
-      setStatus(response.error || t("popupStatusScanFailed", [], "扫描失败。"));
+      setStatus(response.error || t("popupStatusScanFailed", [], "扫描失败。"), { isError: true });
       return;
     }
 
@@ -122,7 +134,7 @@ visibilityBtn.addEventListener("click", async () => {
     });
 
     if (!response.ok) {
-      setStatus(response.error || t("popupStatusVisibilityFailed", [], "切换显示失败。"));
+      setStatus(response.error || t("popupStatusVisibilityFailed", [], "切换显示失败。"), { isError: true });
       return;
     }
 
@@ -146,7 +158,7 @@ clearBtn.addEventListener("click", async () => {
     });
 
     if (!response.ok) {
-      setStatus(response.error || t("popupStatusClearFailed", [], "清除失败。"));
+      setStatus(response.error || t("popupStatusClearFailed", [], "清除失败。"), { isError: true });
       return;
     }
 
@@ -188,7 +200,7 @@ autoTranslateToggle.addEventListener("change", async () => {
     });
 
     if (!response.ok) {
-      setStatus(response.error || t("popupAutoStartFailed", [], "自动翻译启动失败。"));
+      setStatus(response.error || t("popupAutoStartFailed", [], "自动翻译启动失败。"), { isError: true });
       return;
     }
 
@@ -224,7 +236,7 @@ displayModeButtons.forEach((button) => {
         });
 
         if (!response.ok) {
-          setStatus(response.error || t("popupDisplayModeSavedButNotApplied", [], "展示方式已保存，但当前页面暂时无法立即应用。"));
+          setStatus(response.error || t("popupDisplayModeSavedButNotApplied", [], "展示方式已保存，但当前页面暂时无法立即应用。"), { isError: true });
           return;
         }
       }
@@ -249,7 +261,7 @@ studyBtn.addEventListener("click", async () => {
     });
 
     if (!response?.ok) {
-      setStatus(response?.error || t("popupStatusActionFailed", [], "操作失败。"));
+      setStatus(response?.error || t("popupStatusActionFailed", [], "操作失败。"), { isError: true });
       return;
     }
     // 新标签页打开后弹窗通常会自动关闭，这里兜底关闭。
@@ -276,6 +288,8 @@ function render(count) {
   renderConfigSummary();
   updateDisplayModeButtons();
   updateButtonState();
+  // 未配置态顶部已显示引导卡片与“去设置”按钮，隐藏重复的提示条避免弹窗高度超过 Chrome 600px 上限。
+  actionHintEl.hidden = !configNoticeEl.hidden;
 
   if (!isTranslatableTab()) {
     setStatus(t("popupUnsupportedPageStatus", [], "当前页面不支持翻译：请打开普通网页（http/https）。"));
@@ -283,6 +297,7 @@ function render(count) {
       ? t("popupUnsupportedConfiguredHint", [], "自动翻译和展示方式会作为全局设置保存，打开外文网页后生效。")
       : t("popupUnsupportedUnconfiguredHint", [], "先完成 API 配置，再打开普通外文网页使用。"));
     setStateBadge(t("popupBadgeUnavailable", [], "不可用"), "warning");
+    syncStatsPolling();
     return;
   }
 
@@ -302,13 +317,14 @@ function render(count) {
     setStateBadge(t("popupBadgeSkipped", [], "已跳过"), "warning");
   } else if (latestNotice?.reason === "unconfigured") {
     setStatus(t("popupAutoUnconfiguredStatus", [], "自动翻译未启动：请先在设置页填写 API Key 和模型名称。"));
-    setActionHint(t("popupAutoUnconfiguredHint", [], "点击上方“设置”完成 API 配置后再翻译。"));
+    setActionHint(t("popupAutoUnconfiguredHint", [], "点击上方“去设置”完成 API 配置后再翻译。"));
     setStateBadge(t("popupBadgeUnconfigured", [], "未配置"), "warning");
   } else {
     setStatus(t("popupIdleStatus", [], "默认保留原文，并在原文下方显示译文。"));
     setActionHint(t("popupIdleHint", [], "点“开始翻译”处理当前网页；只想补当前视野内内容可点“只翻译当前屏”。"));
     setStateBadge(t("popupBadgeIdle", [], "待机"), "");
   }
+  syncStatsPolling();
 }
 
 async function refreshSettings() {
@@ -449,7 +465,17 @@ function setActionHint(text) {
 }
 
 function hasRequiredConfig() {
-  return String(settings?.apiKey || "").trim().length > 0 && String(settings?.model || "").trim().length > 0;
+  const hasKey = String(settings?.apiKey || "").trim().length > 0;
+  const hasModel = String(settings?.model || "").trim().length > 0;
+  if (!hasKey || !hasModel) return false;
+  const rawUrl = String(settings?.apiUrl || "").trim();
+  if (!rawUrl) return true;
+  try {
+    const url = new URL(rawUrl);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 function isTranslatableTab(tab = currentTab) {
@@ -466,6 +492,8 @@ async function runPopupAction(statusText, action, pendingControl = null) {
   if (busy) return;
 
   busy = true;
+  actionEpoch += 1;
+  stopStatsPolling();
   if (pendingControl?.button && pendingControl.pendingText) {
     pendingControl.button.textContent = pendingControl.pendingText;
   }
@@ -476,13 +504,63 @@ async function runPopupAction(statusText, action, pendingControl = null) {
     await action();
   } catch (error) {
     await recoverPopupState();
-    setStatus(formatPopupError(error));
+    setStatus(formatPopupError(error), { isError: true });
   } finally {
     busy = false;
     if (pendingControl?.button) {
       pendingControl.button.textContent = pendingControl.getFinalText?.() || pendingControl.button.textContent;
     }
     updateButtonState();
+    syncStatsPolling();
+  }
+}
+
+function syncStatsPolling() {
+  const shouldPoll = active && !busy && currentTab?.id && isTranslatableTab() && document.visibilityState !== "hidden";
+  if (!shouldPoll) {
+    stopStatsPolling();
+    return;
+  }
+  if (statsPollTimer) return;
+  statsPollTimer = setInterval(pollStats, STATS_POLL_INTERVAL_MS);
+}
+
+function stopStatsPolling() {
+  if (statsPollTimer) {
+    clearInterval(statsPollTimer);
+    statsPollTimer = null;
+  }
+}
+
+async function pollStats() {
+  if (busy || statsPollInFlight || !active || !currentTab?.id || !isTranslatableTab()) return;
+  const epoch = actionEpoch;
+  const wasActive = active;
+  statsPollInFlight = true;
+  try {
+    const response = await chrome.runtime.sendMessage({
+      action: "get_page_stats",
+      tab: currentTab
+    });
+    if (busy || epoch !== actionEpoch || !response) return;
+
+    active = !!response.active;
+    translationVisible = response.stats?.translationVisible !== false;
+    latestStats = response.stats || {};
+    latestNotice = response.notice || null;
+    renderStats(latestStats);
+    toggleBtn.textContent = active ? t("popupStopTranslation", [], "停止翻译") : t("popupStartTranslation", [], "开始翻译");
+    visibilityBtn.textContent = translationVisible ? t("popupHideTranslations", [], "隐藏译文") : t("popupShowTranslations", [], "显示译文");
+    if (wasActive && !active) {
+      render();
+    } else {
+      updateButtonState();
+    }
+  } catch {
+    // 后台轮询失败时保持当前展示，等待下一次刷新或用户操作。
+  } finally {
+    statsPollInFlight = false;
+    syncStatsPolling();
   }
 }
 
@@ -576,9 +654,10 @@ function disablePopupControls() {
   });
 }
 
-function setStatus(text) {
+function setStatus(text, options = {}) {
   statusEl.textContent = text;
   statusEl.title = text && text.length > 80 ? text : "";
+  statusEl.classList.toggle("is-error", options.isError === true);
 }
 
 function escapeHtml(value) {

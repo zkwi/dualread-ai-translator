@@ -9,7 +9,7 @@
     "message": "Clear all local translation cache?"
   },
   "confirmResetAll": {
-    "message": "Restore all settings to defaults?"
+    "message": "Restore all settings to defaults? This will overwrite your current settings and clear your API Key."
   },
   "confirmResetPrompt": {
     "message": "Restore the default translation prompt?"
@@ -202,6 +202,9 @@
   },
   "messageApiTestSuccess": {
     "message": "API works. Test translation: $1"
+  },
+  "messageApiUrlInvalid": {
+    "message": "API URL must start with http:// or https://."
   },
   "messageAutoSaveFailed": {
     "message": "Auto save failed: $1"
@@ -969,7 +972,7 @@
     "message": "$1 · $2"
   },
   "testButtonMissingTitle": {
-    "message": "Required fields are missing."
+    "message": "Enter $1 first."
   },
   "thinkingHintAuto": {
     "message": "Strongly recommended. Testing the API automatically detects a supported thinking-control parameter."
@@ -1083,12 +1086,12 @@
     "message": "English"
   },
   "uiLanguageJa": {
-    "message": "Japanese"
+    "message": "日本語 (Japanese)"
   },
   "uiLanguageZhCn": {
-    "message": "Simplified Chinese"
+    "message": "简体中文 (Simplified Chinese)"
   },
   "uiLanguageZhTw": {
-    "message": "Traditional Chinese"
+    "message": "繁體中文 (Traditional Chinese)"
   }
 }
