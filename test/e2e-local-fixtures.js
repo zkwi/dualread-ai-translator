@@ -132,6 +132,16 @@ async function main() {
       await testViewportBufferPrefetchesNextScreenBeforeScroll(browser);
       return;
     }
+    if (process.env.TEST_FILTER === "ux-round2") {
+      await testDarkSystemLightPageAndLightCardContrast(browser);
+      await testPageNoticeErrorIsOpaqueInLightAndDarkThemes(browser);
+      await testStoppedErrorRetryStaysInteractiveAndRecoversOnRestart(browser);
+      await testErrorRetryPreventsParentLinkNavigationAndShowsFocusRing(browser);
+      await testSelectionCardMultilinePositionRequestIdAndFallbackCopy(browser);
+      await testTranslationFirstHiddenRestoresOpacityAndHostCssIsolation(browser);
+      await testStorageOnChangedHotSyncsPageSettings(browser);
+      return;
+    }
     await testPreservesLineBreaksInTweetText(browser);
     await testMultipleTextBlocksUseIndependentStreamRequests(browser);
     await testBatchCharacterLimitDoesNotCombineStreamRequests(browser);
@@ -234,6 +244,13 @@ async function main() {
     await testAutoDetectNonLatinScriptsDeltaOnlyAndDynamicFallback(browser);
     await testDeepDomLargePageScrollPerformance(browser);
     await testShowsPageNotice(browser);
+    await testDarkSystemLightPageAndLightCardContrast(browser);
+    await testPageNoticeErrorIsOpaqueInLightAndDarkThemes(browser);
+    await testStoppedErrorRetryStaysInteractiveAndRecoversOnRestart(browser);
+    await testErrorRetryPreventsParentLinkNavigationAndShowsFocusRing(browser);
+    await testSelectionCardMultilinePositionRequestIdAndFallbackCopy(browser);
+    await testTranslationFirstHiddenRestoresOpacityAndHostCssIsolation(browser);
+    await testStorageOnChangedHotSyncsPageSettings(browser);
   } finally {
     await browser.close();
   }
@@ -346,12 +363,14 @@ async function testContentScriptReinjectsWhenVersionChanges(browser) {
   });
 
   assert.strictEqual(await page.evaluate(() => window.__listenerCount()), 1);
+  assert.strictEqual(await page.evaluate(() => window.__storageListenerCount()), 1);
   await page.evaluate(() => {
     window.__llmBilingualTranslator.version = "0.3.19";
   });
   await page.evaluate(contentSource);
 
   assert.strictEqual(await page.evaluate(() => window.__listenerCount()), 1);
+  assert.strictEqual(await page.evaluate(() => window.__storageListenerCount()), 1);
   assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.llmTranslatorVersion), currentContentScriptVersion);
 
   const result = await runTranslation(page);
@@ -3924,8 +3943,739 @@ async function testDeepDomLargePageScrollPerformance(browser) {
   await page.close();
 }
 
+function parseRgbString(colorString) {
+  const match = String(colorString || "").match(/rgba?\(([^)]+)\)/i);
+  assert.ok(match, `expected rgb/rgba color, got ${colorString}`);
+  const parts = match[1].replace(/\//g, " ").split(/[,\s]+/).filter(Boolean).map(Number);
+  return { r: parts[0], g: parts[1], b: parts[2], a: parts.length >= 4 ? parts[3] : 1 };
+}
+
+function compositeOver(foreground, background) {
+  const alpha = Math.max(0, Math.min(1, foreground.a ?? 1));
+  return {
+    r: foreground.r * alpha + background.r * (1 - alpha),
+    g: foreground.g * alpha + background.g * (1 - alpha),
+    b: foreground.b * alpha + background.b * (1 - alpha),
+    a: 1
+  };
+}
+
+function relativeLuminance(rgb) {
+  const linear = [rgb.r, rgb.g, rgb.b].map((channel) => {
+    const s = channel / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+function contrastRatio(fgString, bgString, baseRgb = { r: 255, g: 255, b: 255, a: 1 }) {
+  const bg = compositeOver(parseRgbString(bgString), baseRgb);
+  const fg = compositeOver(parseRgbString(fgString), bg);
+  const l1 = relativeLuminance(fg);
+  const l2 = relativeLuminance(bg);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+async function testDarkSystemLightPageAndLightCardContrast(browser) {
+  // 1) 系统暗黑模式下，未显式声明 color-scheme: dark 的默认白画布页必须判为 light，译文保持深字高对比度。
+  const defaultWhitePage = await createHarnessPage(browser, {
+    colorScheme: "dark",
+    bodyStyle: "font:20px Arial;padding:32px",
+    html: `<main><p id="plain-white">A default white canvas page without explicit background should stay light even under OS dark mode.</p></main>`
+  });
+  await runTranslation(defaultWhitePage);
+  const whiteInfo = await defaultWhitePage.evaluate(() => {
+    const node = document.querySelector(".llm-bilingual-translation.is-done");
+    const style = getComputedStyle(node);
+    return {
+      pageTheme: document.documentElement.dataset.llmTranslatorTheme,
+      localTheme: node.dataset.llmTranslatorLocalTheme,
+      color: style.color,
+      backgroundColor: style.backgroundColor
+    };
+  });
+  assert.strictEqual(whiteInfo.pageTheme, "light");
+  assert.strictEqual(whiteInfo.localTheme, "light");
+  const whiteContrast = contrastRatio(whiteInfo.color, whiteInfo.backgroundColor, { r: 255, g: 255, b: 255, a: 1 });
+  assert.ok(whiteContrast >= 7, `default light page in dark OS should have >=7:1 contrast, got ${whiteContrast.toFixed(2)}`);
+  await defaultWhitePage.close();
+
+  // 2) 系统暗黑 + 深色页面中的白色卡片：bilingual 与 translation-first（以及 loading/error）均必须覆写为深字高对比度。
+  const darkPageWithWhiteCard = await createHarnessPage(browser, {
+    colorScheme: "dark",
+    bodyStyle: "background:#0f172a;color:#f8fafc;font:20px Arial;padding:32px",
+    html: `
+      <main>
+        <section id="dark-card" style="background:#0f172a;color:#f8fafc;padding:20px;margin-bottom:20px">
+          <p id="dark-p">This dark card keeps light translation text on a dark surface.</p>
+        </section>
+        <section id="light-card" style="background:#ffffff;color:#111827;padding:20px">
+          <p id="light-p">This white card inside a dark page must use dark readable translation text.</p>
+        </section>
+      </main>
+    `
+  });
+  await runTranslation(darkPageWithWhiteCard);
+
+  const bilingualMetrics = await darkPageWithWhiteCard.evaluate(() => {
+    const read = (selector) => {
+      const node = document.querySelector(selector);
+      const style = getComputedStyle(node);
+      return {
+        localTheme: node.dataset.llmTranslatorLocalTheme,
+        color: style.color,
+        backgroundColor: style.backgroundColor
+      };
+    };
+    return {
+      pageTheme: document.documentElement.dataset.llmTranslatorTheme,
+      darkCard: read("#dark-card .llm-bilingual-translation.is-done"),
+      lightCard: read("#light-card .llm-bilingual-translation.is-done")
+    };
+  });
+  assert.strictEqual(bilingualMetrics.pageTheme, "dark");
+  assert.strictEqual(bilingualMetrics.darkCard.localTheme, "dark");
+  assert.strictEqual(bilingualMetrics.lightCard.localTheme, "light");
+  assert.strictEqual(bilingualMetrics.lightCard.color, "rgb(24, 49, 83)");
+  const lightCardBilingualContrast = contrastRatio(
+    bilingualMetrics.lightCard.color,
+    bilingualMetrics.lightCard.backgroundColor,
+    { r: 255, g: 255, b: 255, a: 1 }
+  );
+  assert.ok(
+    lightCardBilingualContrast >= 7,
+    `white card in dark page (bilingual) contrast should be >=7:1, got ${lightCardBilingualContrast.toFixed(2)}`
+  );
+  const darkCardContrast = contrastRatio(
+    bilingualMetrics.darkCard.color,
+    bilingualMetrics.darkCard.backgroundColor,
+    { r: 15, g: 23, b: 42, a: 1 }
+  );
+  assert.ok(darkCardContrast >= 7, `dark card contrast should be >=7:1, got ${darkCardContrast.toFixed(2)}`);
+
+  // 切换到 translation-first，再核查白色卡片完成态、加载态与错误态对比度。
+  await darkPageWithWhiteCard.evaluate(() => window.__sendContentMessage({
+    action: "set_display_mode",
+    displayMode: "translation-first"
+  }));
+  const tfLightMetrics = await darkPageWithWhiteCard.evaluate(() => {
+    const node = document.querySelector("#light-card .llm-bilingual-translation");
+    const doneStyle = getComputedStyle(node);
+    const done = { color: doneStyle.color, backgroundColor: doneStyle.backgroundColor };
+    node.className = "llm-bilingual-translation is-loading";
+    const loadingStyle = getComputedStyle(node);
+    const loading = { color: loadingStyle.color, backgroundColor: loadingStyle.backgroundColor };
+    node.className = "llm-bilingual-translation is-error";
+    const errorStyle = getComputedStyle(node);
+    const error = { color: errorStyle.color, backgroundColor: errorStyle.backgroundColor };
+    node.className = "llm-bilingual-translation is-done";
+    return { done, loading, error };
+  });
+  const whiteBase = { r: 255, g: 255, b: 255, a: 1 };
+  const tfDoneContrast = contrastRatio(tfLightMetrics.done.color, tfLightMetrics.done.backgroundColor, whiteBase);
+  const tfLoadingContrast = contrastRatio(tfLightMetrics.loading.color, tfLightMetrics.loading.backgroundColor, whiteBase);
+  const tfErrorContrast = contrastRatio(tfLightMetrics.error.color, tfLightMetrics.error.backgroundColor, whiteBase);
+  assert.ok(tfDoneContrast >= 7, `white card translation-first done contrast should be >=7:1, got ${tfDoneContrast.toFixed(2)}`);
+  assert.ok(tfLoadingContrast >= 4.5, `white card loading contrast should be >=4.5:1, got ${tfLoadingContrast.toFixed(2)}`);
+  assert.ok(tfErrorContrast >= 4.5, `white card error contrast should be >=4.5:1, got ${tfErrorContrast.toFixed(2)}`);
+  await darkPageWithWhiteCard.close();
+
+  // 3) 显式声明 color-scheme: light dark + 暗黑系统：画布应识别为 dark，但深色文字的透明祖先段落推断为 light。
+  const schemePage = await createHarnessPage(browser, {
+    colorScheme: "dark",
+    extraCss: "html { color-scheme: light dark; }",
+    bodyStyle: "font:20px Arial;padding:32px",
+    html: `
+      <main>
+        <p id="light-ink" style="color:#f8fafc">Light ink text on an explicit dark color-scheme canvas keeps dark local theme.</p>
+        <p id="dark-ink" style="color:#111111">Dark ink text over a transparent surface should infer light local theme automatically.</p>
+      </main>
+    `
+  });
+  await runTranslation(schemePage);
+  const schemeMetrics = await schemePage.evaluate(() => ({
+    pageTheme: document.documentElement.dataset.llmTranslatorTheme,
+    lightInkTheme: document.querySelector("#light-ink + .llm-bilingual-translation")?.dataset.llmTranslatorLocalTheme,
+    darkInkTheme: document.querySelector("#dark-ink + .llm-bilingual-translation")?.dataset.llmTranslatorLocalTheme,
+    darkInkColor: getComputedStyle(document.querySelector("#dark-ink + .llm-bilingual-translation")).color
+  }));
+  assert.strictEqual(schemeMetrics.pageTheme, "dark");
+  assert.strictEqual(schemeMetrics.lightInkTheme, "dark");
+  assert.strictEqual(schemeMetrics.darkInkTheme, "light");
+  assert.strictEqual(schemeMetrics.darkInkColor, "rgb(24, 49, 83)");
+  await schemePage.close();
+}
+
+async function testPageNoticeErrorIsOpaqueInLightAndDarkThemes(browser) {
+  for (const scenario of [
+    { name: "light", bodyStyle: "background:#ffffff;color:#111;font:20px Arial;padding:32px", expectedBg: "rgb(255, 241, 242)" },
+    { name: "dark", bodyStyle: "background:#000000;color:#fff;font:20px Arial;padding:32px", expectedBg: "rgb(58, 17, 20)" }
+  ]) {
+    const page = await createHarnessPage(browser, {
+      bodyStyle: scenario.bodyStyle,
+      html: "<main><p>English content ensures content script styles are injected before page notice renders.</p></main>"
+    });
+    await runTranslation(page);
+    await page.evaluate(() => window.__sendContentMessage({
+      action: "show_page_notice",
+      text: "API 请求失败：请检查设置。",
+      isError: true
+    }));
+    await page.waitForSelector(".llm-bilingual-page-notice.is-error");
+    const noticeStyle = await page.evaluate(() => {
+      const notice = document.querySelector(".llm-bilingual-page-notice.is-error");
+      const computed = getComputedStyle(notice);
+      return {
+        theme: document.documentElement.dataset.llmTranslatorTheme,
+        backgroundColor: computed.backgroundColor,
+        color: computed.color,
+        borderLeftColor: computed.borderLeftColor
+      };
+    });
+    const parsedBg = parseRgbString(noticeStyle.backgroundColor);
+    assert.strictEqual(noticeStyle.theme, scenario.name);
+    assert.strictEqual(parsedBg.a, 1, `${scenario.name} error page notice must be opaque, got ${noticeStyle.backgroundColor}`);
+    assert.strictEqual(noticeStyle.backgroundColor, scenario.expectedBg);
+    const ratio = contrastRatio(noticeStyle.color, noticeStyle.backgroundColor);
+    assert.ok(ratio >= 4.5, `${scenario.name} error page notice contrast should be >=4.5:1, got ${ratio.toFixed(2)}`);
+    await page.close();
+  }
+}
+
+async function testStoppedErrorRetryStaysInteractiveAndRecoversOnRestart(browser) {
+  const page = await createHarnessPage(browser, {
+    failFirstTranslate: true,
+    deferIntersectionObserver: true,
+    html: `
+      <main style="position:relative;height:2200px">
+        <p id="visible-err">This visible paragraph fails once, is clicked while stopped, and must recover on restart.</p>
+        <p id="offscreen-err" style="position:absolute;top:1700px;margin:0">This offscreen paragraph stays recoverable too.</p>
+      </main>
+    `
+  });
+
+  await page.evaluate(() => window.__sendContentMessage({ action: "scan_current_area" }));
+  await page.waitForFunction(() => document.querySelectorAll(".llm-bilingual-translation.is-error").length === 1);
+
+  await page.evaluate(() => window.__sendContentMessage({ action: "stop_translation" }));
+  await page.click(".llm-bilingual-translation.is-error");
+
+  const stoppedState = await page.evaluate(() => {
+    const node = document.querySelector(".llm-bilingual-translation.is-error");
+    return {
+      text: node?.textContent || "",
+      role: node?.getAttribute("role") || "",
+      tabindex: node?.getAttribute("tabindex") || "",
+      hasOnClick: typeof node?.onclick === "function",
+      hasOnKeyDown: typeof node?.onkeydown === "function",
+      sourceStatus: document.getElementById("visible-err")?.dataset.llmTranslatorStatus || ""
+    };
+  });
+  assert.match(stoppedState.text, /已停止|开始翻译/);
+  assert.strictEqual(stoppedState.role, "button", "Clicking error block while stopped must keep button role");
+  assert.strictEqual(stoppedState.tabindex, "0", "Clicking error block while stopped must keep tabindex");
+  assert.strictEqual(stoppedState.hasOnClick, true, "Clicking error block while stopped must preserve onclick handler");
+  assert.strictEqual(stoppedState.hasOnKeyDown, true, "Clicking error block while stopped must preserve onkeydown handler");
+  assert.strictEqual(stoppedState.sourceStatus, "error");
+
+  // 重新启动翻译：应自动恢复页内已有 error 段落，不再卡死。
+  await page.evaluate(() => window.__sendContentMessage({ action: "start_translation" }));
+  await page.waitForFunction(() => document.querySelector("#visible-err[data-llm-translator-status='done']"));
+  const recovered = await page.evaluate(async () => {
+    const statsResp = await window.__sendContentMessage({ action: "get_page_stats" });
+    return {
+      doneCount: document.querySelectorAll("#visible-err + .llm-bilingual-translation.is-done").length,
+      errorCount: document.querySelectorAll(".llm-bilingual-translation.is-error").length,
+      stats: statsResp.stats
+    };
+  });
+  assert.strictEqual(recovered.doneCount, 1);
+  assert.strictEqual(recovered.errorCount, 0);
+  assert.strictEqual(recovered.stats.translated, 1);
+  assert.strictEqual(recovered.stats.failed, 0);
+
+  // 再验证：重启后即使某次仍失败，交互监听仍可用，手动点击重试可恢复。
+  await page.evaluate(() => {
+    window.__mockTranslateFailuresRemaining = 1;
+    const p = document.createElement("p");
+    p.id = "second-err";
+    p.textContent = "A second paragraph fails once, then stops, then fails again, then retries cleanly by click.";
+    document.querySelector("main").prepend(p);
+  });
+  await page.waitForFunction(() => document.querySelector("#second-err[data-llm-translator-status='error']"));
+  await page.evaluate(() => window.__sendContentMessage({ action: "stop_translation" }));
+  await page.click("#second-err + .llm-bilingual-translation.is-error");
+  await page.evaluate(() => {
+    window.__mockTranslateFailuresRemaining = 1;
+    return window.__sendContentMessage({ action: "start_translation" });
+  });
+  await page.waitForFunction(() => (
+    document.querySelector("#second-err + .llm-bilingual-translation.is-error")?.textContent.includes("点击重试")
+  ));
+  await page.click("#second-err + .llm-bilingual-translation.is-error");
+  await page.waitForFunction(() => document.querySelector("#second-err[data-llm-translator-status='done']"));
+  await page.close();
+}
+
+async function testErrorRetryPreventsParentLinkNavigationAndShowsFocusRing(browser) {
+  const page = await createHarnessPage(browser, {
+    failFirstTranslate: true,
+    html: `
+      <main>
+        <ul style="list-style:none;padding:0;margin:0">
+          <li id="card-item-1" style="padding:12px;border:1px solid #ddd;cursor:pointer">
+            <a id="card-link-1" href="#navigated-click">
+              <div id="link-story-1">Clicking retry inside a clickable news or social card must never navigate the parent link.</div>
+            </a>
+          </li>
+        </ul>
+      </main>
+    `
+  });
+
+  await page.evaluate(() => {
+    window.__parentClickCount = 0;
+    window.__parentKeydownCount = 0;
+    const item = document.getElementById("card-item-1");
+    const link = document.getElementById("card-link-1");
+    item.addEventListener("click", () => { window.__parentClickCount += 1; });
+    item.addEventListener("keydown", () => { window.__parentKeydownCount += 1; });
+    link.addEventListener("click", () => { window.__parentClickCount += 1; });
+  });
+
+  await page.evaluate(() => window.__sendContentMessage({ action: "scan_current_area" }));
+  await page.waitForFunction(() => document.querySelectorAll(".llm-bilingual-translation.is-error").length === 1);
+
+  // 用鼠标点击错误重试块：不能冒泡到父 li / a，也不能触发 hash 跳转。
+  await page.click(".llm-bilingual-translation.is-error");
+  await page.waitForFunction(() => document.querySelectorAll(".llm-bilingual-translation.is-done").length === 1);
+  const clickResult = await page.evaluate(() => ({
+    parentClicks: window.__parentClickCount,
+    hash: window.location.hash
+  }));
+  assert.strictEqual(clickResult.parentClicks, 0, "Clicking error retry must stopPropagation and not trigger parent card/link handlers");
+  assert.strictEqual(clickResult.hash, "", "Clicking error retry must preventDefault and not navigate parent <a>");
+
+  // 添加第二个失败卡片，通过键盘 Tab 触发 :focus-visible 焦点环并按 Enter 重试。
+  await page.evaluate(() => {
+    window.__mockTranslateFailuresRemaining = 1;
+    const ul = document.querySelector("ul");
+    const li = document.createElement("li");
+    li.id = "card-item-2";
+    li.innerHTML = `<a id="card-link-2" href="#navigated-key">Keyboard retry on a failed translation block must show a focus ring and never bubble keydown.</a>`;
+    li.addEventListener("keydown", () => { window.__parentKeydownCount += 1; });
+    ul.appendChild(li);
+  });
+  await page.waitForFunction(() => document.querySelectorAll(".llm-bilingual-translation.is-error").length === 1);
+
+  await page.focus("#card-link-2");
+  await page.keyboard.press("Tab");
+  const errorFocusStyle = await page.evaluate(() => {
+    const active = document.activeElement;
+    const style = active ? getComputedStyle(active) : null;
+    return {
+      isErrorNode: !!active?.classList?.contains("is-error"),
+      matchesFocusVisible: !!active?.matches?.(":focus-visible"),
+      outlineStyle: style?.outlineStyle || "",
+      outlineWidth: parseFloat(style?.outlineWidth || "0")
+    };
+  });
+  assert.strictEqual(errorFocusStyle.isErrorNode, true);
+  assert.strictEqual(errorFocusStyle.matchesFocusVisible, true);
+  assert.notStrictEqual(errorFocusStyle.outlineStyle, "none");
+  assert.ok(errorFocusStyle.outlineWidth >= 2, `Error focus ring should be >= 2px, got ${errorFocusStyle.outlineWidth}`);
+
+  await page.evaluate(() => {
+    window.__parentKeydownCount = 0;
+  });
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelectorAll(".llm-bilingual-translation.is-error").length === 0);
+  const keyResult = await page.evaluate(() => ({
+    parentKeydowns: window.__parentKeydownCount,
+    hash: window.location.hash
+  }));
+  assert.strictEqual(keyResult.parentKeydowns, 0, "Keydown Enter on error retry must stopPropagation");
+  assert.strictEqual(keyResult.hash, "", "Keydown Enter on error retry must prevent parent navigation");
+
+  // 验证划词浮窗按钮 :focus-visible 焦点环。
+  await page.evaluate(() => window.__sendContentMessage({
+    action: "show_selection_translation",
+    requestId: 1,
+    originalText: "Focus test.",
+    translatedText: "焦点测试。"
+  }));
+  await page.waitForSelector(".llm-bilingual-selection-card");
+  await page.locator(".llm-bilingual-selection-card [data-action='copy']").focus();
+  await page.keyboard.press("Tab");
+  const buttonFocusStyle = await page.evaluate(() => {
+    const active = document.activeElement;
+    const style = active ? getComputedStyle(active) : null;
+    return {
+      isCloseBtn: active?.dataset?.action === "close",
+      matchesFocusVisible: !!active?.matches?.(":focus-visible"),
+      outlineStyle: style?.outlineStyle || "",
+      outlineWidth: parseFloat(style?.outlineWidth || "0")
+    };
+  });
+  assert.strictEqual(buttonFocusStyle.isCloseBtn, true);
+  assert.strictEqual(buttonFocusStyle.matchesFocusVisible, true);
+  assert.notStrictEqual(buttonFocusStyle.outlineStyle, "none");
+  assert.ok(buttonFocusStyle.outlineWidth >= 2, `Selection card button focus ring should be >= 2px, got ${buttonFocusStyle.outlineWidth}`);
+
+  await page.close();
+}
+
+async function testSelectionCardMultilinePositionRequestIdAndFallbackCopy(browser) {
+  const page = await createHarnessPage(browser, {
+    viewport: { width: 900, height: 640 },
+    bodyStyle: "margin:0;padding:24px;font:18px/1.6 Arial",
+    html: `
+      <main>
+        <p id="multiline-top" style="width:260px;margin:20px 0 0 40px">
+          Line one starts a long multi-line selection that wraps cleanly onto line two, line three, and line four so the floating card must clear the full bounding box.
+        </p>
+        <div style="height:260px"></div>
+        <p id="multiline-bottom" style="width:260px;margin:0 0 0 40px">
+          Bottom multi-line selection near the lower edge of the viewport must flip the floating card above line one without covering the selected text.
+        </p>
+      </main>
+    `
+  });
+
+  // 1) 多行选区包围盒定位：loading 与长译文 done 均不得覆盖第 2 行起正文，也不得骤跳右下角。
+  await selectTextInElement(page, "#multiline-top");
+  const topSelectionRect = await page.evaluate(() => {
+    const rect = window.getSelection().getRangeAt(0).getBoundingClientRect();
+    return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right, height: rect.height };
+  });
+  assert.ok(topSelectionRect.height >= 80, `Expected multi-line selection height >= 80px, got ${topSelectionRect.height}`);
+
+  await page.evaluate(() => window.__sendContentMessage({
+    action: "show_selection_translation",
+    requestId: 1,
+    originalText: "Line one starts a long multi-line selection.",
+    loading: true
+  }));
+  await page.waitForSelector(".llm-bilingual-selection-card.is-loading");
+  const loadingLayout = await page.locator(".llm-bilingual-selection-card").evaluate((card) => {
+    const rect = card.getBoundingClientRect();
+    return {
+      top: rect.top,
+      bottom: rect.bottom,
+      left: rect.left,
+      rightStyle: card.style.right,
+      bottomStyle: card.style.bottom
+    };
+  });
+  assert.ok(
+    loadingLayout.top >= topSelectionRect.bottom - 1,
+    `Loading card must sit below full multi-line selection (${topSelectionRect.bottom}), got top=${loadingLayout.top}`
+  );
+  assert.strictEqual(loadingLayout.rightStyle, "auto");
+  assert.strictEqual(loadingLayout.bottomStyle, "auto");
+
+  const longTranslation = Array.from({ length: 10 }, (_, idx) => (
+    `第 ${idx + 1} 段较长译文内容，用来验证高度变大后浮窗仍锚定在选区附近且绝不会骤跳到屏幕右下角。`
+  )).join("\n");
+  await page.evaluate((translatedText) => window.__sendContentMessage({
+    action: "show_selection_translation",
+    requestId: 1,
+    originalText: "Line one starts a long multi-line selection.",
+    translatedText
+  }), longTranslation);
+  await page.waitForFunction(() => document.querySelectorAll(".llm-bilingual-selection-card.is-loading").length === 0);
+  const doneLayout = await page.locator(".llm-bilingual-selection-card").evaluate((card) => {
+    const rect = card.getBoundingClientRect();
+    return {
+      top: rect.top,
+      bottom: rect.bottom,
+      left: rect.left,
+      rightStyle: card.style.right,
+      bottomStyle: card.style.bottom
+    };
+  });
+  const overlapsTopSelection = !(doneLayout.top >= topSelectionRect.bottom - 1 || doneLayout.bottom <= topSelectionRect.top + 1);
+  assert.strictEqual(overlapsTopSelection, false, `Done card must not cover multi-line selection: sel=${JSON.stringify(topSelectionRect)}, card=${JSON.stringify(doneLayout)}`);
+  assert.strictEqual(doneLayout.rightStyle, "auto", "Done card must not jump to bottom-right fallback");
+  assert.strictEqual(doneLayout.bottomStyle, "auto", "Done card must not jump to bottom-right fallback");
+  assert.ok(Math.abs(doneLayout.left - loadingLayout.left) <= 2, "Done card should stay horizontally anchored near selection");
+
+  // 视口底部的多行选区：应自动向上翻转到选区上方，不遮挡选区。
+  await selectTextInElement(page, "#multiline-bottom");
+  const bottomSelectionRect = await page.evaluate(() => {
+    const rect = window.getSelection().getRangeAt(0).getBoundingClientRect();
+    return { top: rect.top, bottom: rect.bottom, left: rect.left, height: rect.height };
+  });
+  await page.evaluate(() => window.__sendContentMessage({
+    action: "show_selection_translation",
+    requestId: 2,
+    originalText: "Bottom multi-line selection.",
+    translatedText: "底部选区译文，应翻转到选区上方显示。"
+  }));
+  await page.waitForSelector(".llm-bilingual-selection-card");
+  const flippedLayout = await page.locator(".llm-bilingual-selection-card").evaluate((card) => {
+    const rect = card.getBoundingClientRect();
+    return { top: rect.top, bottom: rect.bottom, rightStyle: card.style.right, bottomStyle: card.style.bottom };
+  });
+  assert.ok(
+    flippedLayout.bottom <= bottomSelectionRect.top + 1,
+    `Bottom selection card should flip above selection (${bottomSelectionRect.top}), got bottom=${flippedLayout.bottom}`
+  );
+  assert.strictEqual(flippedLayout.rightStyle, "auto");
+  assert.strictEqual(flippedLayout.bottomStyle, "auto");
+
+  // 2) requestId 关闭防重弹 & 过期旧请求不覆盖新选区。
+  await page.evaluate(() => window.__sendContentMessage({
+    action: "show_selection_translation",
+    requestId: 10,
+    originalText: "Request ten is loading.",
+    loading: true
+  }));
+  await page.waitForSelector(".llm-bilingual-selection-card.is-loading");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelectorAll(".llm-bilingual-selection-card").length === 0);
+
+  const dismissedResp = await page.evaluate(() => window.__sendContentMessage({
+    action: "show_selection_translation",
+    requestId: 10,
+    originalText: "Request ten is loading.",
+    translatedText: "已关闭请求的迟到译文。"
+  }));
+  assert.strictEqual(dismissedResp.ignored, true);
+  assert.strictEqual(await page.locator(".llm-bilingual-selection-card").count(), 0, "Dismissed selection request must not reopen card");
+
+  await page.evaluate(() => window.__sendContentMessage({
+    action: "show_selection_translation",
+    requestId: 11,
+    originalText: "Older slow selection.",
+    loading: true
+  }));
+  await page.evaluate(() => window.__sendContentMessage({
+    action: "show_selection_translation",
+    requestId: 12,
+    originalText: "Newer fast selection.",
+    loading: true
+  }));
+  await page.evaluate(() => window.__sendContentMessage({
+    action: "show_selection_translation",
+    requestId: 12,
+    originalText: "Newer fast selection.",
+    translatedText: "最新选区的译文。"
+  }));
+  const staleResp = await page.evaluate(() => window.__sendContentMessage({
+    action: "show_selection_translation",
+    requestId: 11,
+    originalText: "Older slow selection.",
+    translatedText: "过期旧选区的迟到译文。"
+  }));
+  assert.strictEqual(staleResp.ignored, true);
+  const visibleCardText = await page.locator(".llm-bilingual-selection-card").innerText();
+  assert.ok(visibleCardText.includes("最新选区的译文。"));
+  assert.ok(!visibleCardText.includes("过期旧选区"));
+
+  // 3) HTTP 页面无 navigator.clipboard 时降级 execCommand("copy")，且双方均失败时显式报复制失败。
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+    window.__execCommandCopies = [];
+    window.__execCommandShouldSucceed = true;
+    document.execCommand = (command) => {
+      if (command !== "copy") return false;
+      window.__execCommandCopies.push(document.activeElement?.value || "");
+      return window.__execCommandShouldSucceed;
+    };
+  });
+  await page.click(".llm-bilingual-selection-card [data-action='copy']");
+  await page.waitForFunction(() => document.querySelector(".llm-bilingual-selection-card__status")?.textContent.includes("已复制"));
+  const fallbackCopied = await page.evaluate(() => window.__execCommandCopies);
+  assert.deepStrictEqual(fallbackCopied, ["最新选区的译文。"]);
+
+  await page.evaluate(() => {
+    window.__execCommandShouldSucceed = false;
+  });
+  await page.click(".llm-bilingual-selection-card [data-action='copy']");
+  await page.waitForFunction(() => document.querySelector(".llm-bilingual-selection-card [data-action='copy']")?.textContent === "复制失败");
+  const failedStatus = await page.locator(".llm-bilingual-selection-card__status").textContent();
+  assert.match(failedStatus, /复制失败/);
+
+  // navigator.clipboard.writeText 抛错时同样自动降级到 execCommand("copy")。
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        async writeText() {
+          throw new Error("NotAllowedError");
+        }
+      }
+    });
+    window.__execCommandShouldSucceed = true;
+  });
+  await page.click(".llm-bilingual-selection-card [data-action='copy']");
+  await page.waitForFunction(() => document.querySelector(".llm-bilingual-selection-card__status")?.textContent.includes("已复制"));
+  assert.strictEqual(await page.evaluate(() => window.__execCommandCopies.length), 3);
+
+  await page.close();
+}
+
+async function testTranslationFirstHiddenRestoresOpacityAndHostCssIsolation(browser) {
+  const page = await createHarnessPage(browser, {
+    displayMode: "translation-first",
+    extraCss: `
+      #aggressive-host {
+        text-transform: uppercase;
+        letter-spacing: 6px;
+        text-indent: 40px;
+        text-decoration: underline;
+        text-shadow: 2px 2px 4px rgba(255, 0, 0, 0.8);
+      }
+      #aggressive-host * {
+        text-decoration: underline;
+      }
+    `,
+    html: `
+      <main id="aggressive-host">
+        <p id="styled-story">This host container applies aggressive typography styles that must not leak into translations.</p>
+      </main>
+    `
+  });
+
+  await runTranslation(page);
+
+  const visibleState = await page.evaluate(() => {
+    const source = document.getElementById("styled-story");
+    const translation = document.querySelector(".llm-bilingual-translation.is-done");
+    const tStyle = getComputedStyle(translation);
+    return {
+      sourceOpacity: getComputedStyle(source).opacity,
+      textTransform: tStyle.textTransform,
+      letterSpacing: tStyle.letterSpacing,
+      textIndent: tStyle.textIndent,
+      textDecorationLine: tStyle.textDecorationLine,
+      textShadow: tStyle.textShadow,
+      boxSizing: tStyle.boxSizing,
+      overflowWrap: tStyle.overflowWrap
+    };
+  });
+
+  assert.strictEqual(visibleState.sourceOpacity, "0.52");
+  assert.strictEqual(visibleState.textTransform, "none");
+  assert.strictEqual(visibleState.letterSpacing, "normal");
+  assert.strictEqual(visibleState.textIndent, "0px");
+  assert.strictEqual(visibleState.textDecorationLine, "none");
+  assert.strictEqual(visibleState.textShadow, "none");
+  assert.strictEqual(visibleState.boxSizing, "border-box");
+  assert.strictEqual(visibleState.overflowWrap, "anywhere");
+
+  // 译文优先模式下隐藏译文：原文必须立即恢复 100% 不透明。
+  await page.evaluate(() => window.__sendContentMessage({ action: "set_translation_visibility", visible: false }));
+  const hiddenState = await page.evaluate(() => ({
+    sourceOpacity: getComputedStyle(document.getElementById("styled-story")).opacity,
+    translationDisplay: getComputedStyle(document.querySelector(".llm-bilingual-translation.is-done")).display
+  }));
+  assert.strictEqual(hiddenState.translationDisplay, "none");
+  assert.strictEqual(hiddenState.sourceOpacity, "1", "Hiding translations in translation-first mode must restore source opacity to 1");
+
+  // 再次显示译文：原文恢复 0.52 弱化态（等待 160ms 透明度过渡完成）。
+  await page.evaluate(() => window.__sendContentMessage({ action: "set_translation_visibility", visible: true }));
+  await page.waitForFunction(() => getComputedStyle(document.getElementById("styled-story")).opacity === "0.52");
+  const restoredOpacity = await page.evaluate(() => getComputedStyle(document.getElementById("styled-story")).opacity);
+  assert.strictEqual(restoredOpacity, "0.52");
+
+  await page.close();
+}
+
+async function testStorageOnChangedHotSyncsPageSettings(browser) {
+  const enLocaleMessages = JSON.parse(
+    fs.readFileSync(path.join(extensionDir, "_locales", "en", "messages.json"), "utf8")
+  );
+  const page = await createHarnessPage(browser, {
+    displayMode: "bilingual",
+    maxConcurrentBatches: 1,
+    translateDelayMs: 320,
+    uiLanguage: "zh_CN",
+    sourceLanguage: "English",
+    targetLanguage: "简体中文",
+    localeMessages: { en: enLocaleMessages },
+    html: `
+      <main id="sync-main">
+        <p id="p1">First paragraph starts under concurrency one before settings hot-sync raises the limit.</p>
+        <p id="p2">Second paragraph waits in queue until maxConcurrentBatches increases via storage change.</p>
+        <p id="p3">Third paragraph also benefits from live concurrency synchronization without page reload.</p>
+        <p id="p4">Fourth paragraph completes the initial English set cleanly.</p>
+      </main>
+    `
+  });
+
+  // 1) 启动翻译（初始并发 1，模式 bilingual），在队列排队期间触发 storage.onChanged 同步 displayMode、maxConcurrentBatches 与 uiLanguage。
+  await page.evaluate(() => window.__sendContentMessage({ action: "start_translation" }));
+  await page.waitForTimeout(40);
+  const beforeSync = await page.evaluate(() => ({
+    mode: document.documentElement.dataset.llmTranslatorMode,
+    maxConcurrent: window.__maxConcurrentStreamRequests
+  }));
+  assert.strictEqual(beforeSync.mode, "bilingual");
+  assert.strictEqual(beforeSync.maxConcurrent, 1);
+
+  await page.evaluate(() => {
+    window.__emitStorageChange({
+      displayMode: { oldValue: "bilingual", newValue: "translation-first" },
+      maxConcurrentBatches: { oldValue: 1, newValue: 3 },
+      uiLanguage: { oldValue: "zh_CN", newValue: "en" }
+    });
+  });
+
+  await page.waitForFunction(() => window.__maxConcurrentStreamRequests >= 2);
+  await page.waitForFunction(() => document.querySelectorAll(".llm-bilingual-translation.is-done").length === 4);
+
+  const syncedState = await page.evaluate(async () => {
+    const statsResp = await window.__sendContentMessage({ action: "get_page_stats" });
+    await window.__sendContentMessage({
+      action: "show_selection_translation",
+      requestId: 1,
+      originalText: "Synced locale check.",
+      translatedText: "语言同步检查。"
+    });
+    const card = document.querySelector(".llm-bilingual-selection-card");
+    return {
+      mode: document.documentElement.dataset.llmTranslatorMode,
+      statsMode: statsResp.stats.displayMode,
+      maxConcurrent: window.__maxConcurrentStreamRequests,
+      cardTitle: card?.querySelector("[data-role='title']")?.textContent || "",
+      copyText: card?.querySelector("[data-action='copy']")?.textContent || "",
+      closeText: card?.querySelector("[data-action='close']")?.textContent || ""
+    };
+  });
+  assert.strictEqual(syncedState.mode, "translation-first");
+  assert.strictEqual(syncedState.statsMode, "translation-first");
+  assert.ok(syncedState.maxConcurrent >= 2, `Expected live concurrency ramp-up >= 2, got ${syncedState.maxConcurrent}`);
+  assert.strictEqual(syncedState.cardTitle, "Selected text translation");
+  assert.strictEqual(syncedState.copyText, "Copy translation");
+  assert.strictEqual(syncedState.closeText, "Close");
+
+  // 2) 热同步 sourceLanguage / targetLanguage 后，新增日文段落自动按新语言方向翻译。
+  await page.evaluate(() => {
+    window.__emitStorageChange({
+      sourceLanguage: { oldValue: "English", newValue: "Japanese" },
+      targetLanguage: { oldValue: "简体中文", newValue: "English" }
+    });
+    const jp = document.createElement("p");
+    jp.id = "ja-after-sync";
+    jp.textContent = "これは設定のリアルタイム同期後に追加された日本語の段落です。翻訳されるべきです。";
+    document.getElementById("sync-main").appendChild(jp);
+  });
+  await page.waitForFunction(() => document.getElementById("ja-after-sync")?.dataset.llmTranslatorStatus === "done", { timeout: 4000 });
+  const requestedJapanese = await page.evaluate(() => (
+    window.__mockItems.some((item) => item.includes("リアルタイム同期"))
+  ));
+  assert.strictEqual(requestedJapanese, true, "Updated sourceLanguage/targetLanguage via storage.onChanged should translate newly added Japanese text");
+
+  await page.close();
+}
+
 async function createHarnessPage(browser, options = {}) {
   const page = await browser.newPage({ viewport: options.viewport || { width: 1000, height: 800 } });
+  if (options.colorScheme) {
+    await page.emulateMedia({ colorScheme: options.colorScheme });
+  }
   const bodyStyle = options.bodyStyle || "font:20px Arial;padding:32px";
 
   const docHtml = `<!doctype html>
@@ -4029,9 +4779,28 @@ async function createHarnessPage(browser, options = {}) {
     failFirstTranslate,
     translationText,
     cachedResponsesRemaining,
-    deltaOnly
+    deltaOnly,
+    localeMessages
   }) => {
     const listeners = [];
+    const storageListeners = [];
+    const originalFetch = typeof window.fetch === "function" ? window.fetch.bind(window) : null;
+
+    if (localeMessages && Object.keys(localeMessages).length > 0) {
+      window.fetch = async (url, ...rest) => {
+        const match = String(url || "").match(/^mock-ext:\/\/_locales\/([^/]+)\/messages\.json$/);
+        if (match && localeMessages[match[1]]) {
+          return {
+            ok: true,
+            async json() {
+              return localeMessages[match[1]];
+            }
+          };
+        }
+        if (originalFetch) return originalFetch(url, ...rest);
+        throw new Error(`Unexpected fetch: ${url}`);
+      };
+    }
 
     window.__mockSettings = settings;
     window.__mockItems = [];
@@ -4054,9 +4823,21 @@ async function createHarnessPage(browser, options = {}) {
             window.__storageGetCalls.push(normalizedKeys);
             return Object.fromEntries(normalizedKeys.map((key) => [key, settings[key]]));
           }
+        },
+        onChanged: {
+          addListener(listener) {
+            storageListeners.push(listener);
+          },
+          removeListener(listener) {
+            const index = storageListeners.indexOf(listener);
+            if (index >= 0) storageListeners.splice(index, 1);
+          }
         }
       },
       runtime: {
+        getURL(relPath) {
+          return `mock-ext://${String(relPath || "").replace(/^\/+/, "")}`;
+        },
         connect({ name } = {}) {
           const messageListeners = [];
           const disconnectListeners = [];
@@ -4271,6 +5052,17 @@ async function createHarnessPage(browser, options = {}) {
     };
 
     window.__listenerCount = () => listeners.length;
+    window.__storageListenerCount = () => storageListeners.length;
+    window.__emitStorageChange = (changes, areaName = "local") => {
+      if (areaName === "local" && changes && typeof changes === "object") {
+        for (const [key, change] of Object.entries(changes)) {
+          if (change && Object.prototype.hasOwnProperty.call(change, "newValue")) {
+            settings[key] = change.newValue;
+          }
+        }
+      }
+      storageListeners.slice().forEach((listener) => listener(changes, areaName));
+    };
     window.__sendContentMessage = (request) => new Promise((resolve, reject) => {
       if (listeners.length === 0) {
         reject(new Error("No content listener registered."));
@@ -4288,6 +5080,7 @@ async function createHarnessPage(browser, options = {}) {
       apiUrl: "http://127.0.0.1/mock/v1/chat/completions",
       apiKey: "mock-key",
       model: "mock-model",
+      uiLanguage: options.uiLanguage || "auto",
       sourceLanguage: options.sourceLanguage || "English",
       targetLanguage: options.targetLanguage || "简体中文",
       batchSize: options.batchSize ?? 4,
@@ -4307,7 +5100,8 @@ async function createHarnessPage(browser, options = {}) {
     failFirstTranslate: options.failFirstTranslate === true,
     translationText: options.translationText || "",
     cachedResponsesRemaining: options.cachedResponsesRemaining || 0,
-    deltaOnly: options.deltaOnly === true
+    deltaOnly: options.deltaOnly === true,
+    localeMessages: options.localeMessages || null
   });
 
   await page.evaluate(sharedSource);
