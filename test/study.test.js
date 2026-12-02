@@ -6,6 +6,7 @@ const { STUDY_LESSON: LESSON } = require("./fixtures/study-lesson.js");
 testLevelsAndSourcePreparation();
 testEnglishDetection();
 testPromptMessages();
+testLocalSelectionArticleMode();
 testCacheKey();
 testParseOutputSectionsAndFlags();
 testParseArticleBlocks();
@@ -73,6 +74,149 @@ function testPromptMessages() {
   assert.match(selection, /Selected text:/);
   assert.doesNotMatch(selection, /@@TRUNCATED right after/);
   assert.match(selection, /The learner's language: 简体中文/);
+}
+
+function testLocalSelectionArticleMode() {
+  assert.strictEqual(study.STUDY_PROMPT_VERSION, "3", "跳过选中原文复写后应递增提示词版本以刷新旧缓存");
+
+  assert.strictEqual(study.formatLocalStudyArticle("   \r\n\t "), "");
+  assert.strictEqual(
+    study.formatLocalStudyArticle("  The city council  opened a library.\r\n\r\n\r\nResidents\u00a0cheered\tand smiled.  "),
+    "¶1 The city council opened a library.\n\n¶2 Residents cheered and smiled."
+  );
+  assert.strictEqual(
+    study.formatLocalStudyArticle("First line\nwrapped here.\n\nSecond paragraph."),
+    "¶1 First line wrapped here.\n\n¶2 Second paragraph."
+  );
+  assert.strictEqual(
+    study.formatLocalStudyArticle("First paragraph.\nSecond paragraph."),
+    "¶1 First paragraph.\n\n¶2 Second paragraph.",
+    "无空行但按单换行分段时应拆成独立编号段落"
+  );
+  assert.strictEqual(
+    study.formatLocalStudyArticle("The city council opened a new\npublic library on Monday."),
+    "¶1 The city council opened a new public library on Monday.",
+    "无空行且句中折行应拼回同一段"
+  );
+
+  const rawSelection = [
+    "The city council opened a new public library on Monday, ending years of delays.",
+    "",
+    "Residents had campaigned for the project since 2019, arguing that the old building was falling apart."
+  ].join("\n");
+  const localArticleText = study.getLocalSelectionArticle("selection", rawSelection);
+  assert.strictEqual(
+    localArticleText,
+    [
+      "¶1 The city council opened a new public library on Monday, ending years of delays.",
+      "",
+      "¶2 Residents had campaigned for the project since 2019, arguing that the old building was falling apart."
+    ].join("\n")
+  );
+  assert.strictEqual(study.getLocalSelectionArticle("page", rawSelection), "");
+  assert.strictEqual(study.getLocalSelectionArticle("selection", "Picked text"), "");
+  assert.strictEqual(study.getLocalSelectionArticle("selection", "这是一段中文选区，不是英文段落。".repeat(3)), "");
+
+  const prompt = study.buildStudyMessages({
+    title: "Library news",
+    url: "https://example.com/news",
+    text: rawSelection,
+    source: "selection",
+    cut: true,
+    level: "cet6",
+    targetLanguage: "简体中文"
+  })[1].content;
+  assert.match(prompt, /skip @@ARTICLE/i);
+  assert.strictEqual(prompt.includes("\n@@ARTICLE\n"), false, "选中文本精读提示词不应要求模型输出 @@ARTICLE 段");
+  assert.match(prompt, /@@NOT_ENGLISH/);
+  assert.match(prompt, /Put the line @@TRUNCATED right after @@TITLE\./);
+  assert.ok(prompt.includes(`<<<\n${localArticleText}\n>>>`), "提示词中应直接给出本地已编号的 ¶1/¶2 原文");
+  const order = ["@@TITLE", "@@KEY", "@@VOCAB", "@@TRANSLATION", "@@GRAMMAR", "@@SENTENCES", "@@PARAGRAPHS", "@@END"]
+    .map((marker) => prompt.indexOf(`\n${marker}\n`));
+  assert.ok(order.every((index, i) => index > 0 && (i === 0 || index > order[i - 1])), "跳过 @@ARTICLE 后的章节顺序必须保持一致");
+
+  // 0ms 首屏：模型尚未输出任何 token 时，应立即用 localArticleText 渲染正文。
+  const instant = study.parseStudyOutput("", false, { localArticleText });
+  assert.strictEqual(instant.sections.ARTICLE, localArticleText);
+  assert.strictEqual(instant.current, "");
+
+  const selectionOutput = [
+    "@@TITLE",
+    "City opens new library",
+    "@@KEY",
+    "- The city council opened a new public library on Monday, ending years of delays.",
+    "@@VOCAB",
+    "- ==council== [市议会] /ˈkaʊnsl/ n. 市议会",
+    "@@TRANSLATION",
+    "¶1 市议会周一开放了一座新的公共图书馆，结束了多年的拖延。",
+    "",
+    "¶2 居民们自 2019 年起就为这个项目奔走，称旧馆已经破败不堪。",
+    "@@GRAMMAR",
+    "### 现在分词作结果状语",
+    "> The city council opened a new public library on Monday, ==ending years of delays==.",
+    "- Explain: 引出结果。",
+    "@@SENTENCES",
+    "### 伴随状语",
+    "> Residents had campaigned for the project since 2019, arguing that the old building was falling apart.",
+    "- Core: Residents had campaigned for the project",
+    "- Structure: arguing that ... 作伴随状语",
+    "@@PARAGRAPHS",
+    "- ¶1-2: 图书馆在居民奔走后终于开放。",
+    "@@END"
+  ].join("\n");
+
+  const parsedSelection = study.parseStudyOutput(selectionOutput, true, { localArticleText });
+  assert.strictEqual(parsedSelection.sections.ARTICLE, localArticleText);
+  assert.strictEqual(parsedSelection.sections.TITLE, "City opens new library");
+  assert.strictEqual(study.isCompleteStudyOutput(selectionOutput, { localArticleText }), true);
+  assert.strictEqual(study.isCompleteStudyOutput(selectionOutput), false, "未提供本地选文时，缺少 @@ARTICLE 的输出不能被判完整");
+  assert.strictEqual(
+    study.isCompleteStudyOutput(selectionOutput.replace("¶2 居民们自 2019 年起就为这个项目奔走，称旧馆已经破败不堪。", ""), { localArticleText }),
+    false,
+    "选区精读漏译段落时不能判完整"
+  );
+
+  // 落盘前自动在 @@TITLE 后合入 @@ARTICLE，使缓存格式单一统一。
+  const merged = study.mergeLocalStudyArticle(selectionOutput, localArticleText);
+  assert.ok(merged.includes(`@@TITLE\nCity opens new library\n@@ARTICLE\n${localArticleText}\n@@KEY`));
+  assert.strictEqual(study.isCompleteStudyOutput(merged), true, "合入 @@ARTICLE 后的缓存文本应直接通过常规完整度检查");
+
+  const withTruncated = selectionOutput.replace("@@KEY", "@@TRUNCATED\n@@KEY");
+  const mergedTruncated = study.mergeLocalStudyArticle(withTruncated, localArticleText);
+  const parsedTruncated = study.parseStudyOutput(mergedTruncated, true);
+  assert.strictEqual(parsedTruncated.sections.ARTICLE, localArticleText);
+  assert.strictEqual(parsedTruncated.flags.has("TRUNCATED"), true);
+  assert.strictEqual(study.isCompleteStudyOutput(mergedTruncated), true);
+
+  const withEmptyArticle = selectionOutput.replace("@@KEY", "@@ARTICLE\n@@KEY");
+  const mergedEmptyArticle = study.mergeLocalStudyArticle(withEmptyArticle, localArticleText);
+  assert.strictEqual((mergedEmptyArticle.match(/^@@ARTICLE$/gm) || []).length, 1);
+  assert.strictEqual(study.parseStudyOutput(mergedEmptyArticle, true).sections.ARTICLE, localArticleText);
+
+  // 模型出于习惯仍输出 @@ARTICLE 时完全兼容，不覆写也不重复插入。
+  const modelArticle = "¶1 Model custom copy of the paragraph.";
+  const withModelArticle = [
+    "@@TITLE",
+    "City opens new library",
+    "@@ARTICLE",
+    modelArticle,
+    "@@TRANSLATION",
+    "¶1 模型自定义段落译文。",
+    "@@END"
+  ].join("\n");
+  assert.strictEqual(study.parseStudyOutput(withModelArticle, true, { localArticleText }).sections.ARTICLE, modelArticle);
+  assert.strictEqual(study.mergeLocalStudyArticle(withModelArticle, localArticleText), withModelArticle);
+
+  // 非英文 / 无正文标记出现时不得回填本地选文。
+  const notEnglish = study.parseStudyOutput("@@NOT_ENGLISH", true, { localArticleText });
+  assert.strictEqual(notEnglish.flags.has("NOT_ENGLISH"), true);
+  assert.strictEqual(notEnglish.sections.ARTICLE, undefined);
+  assert.strictEqual(study.mergeLocalStudyArticle("@@NOT_ENGLISH", localArticleText), "@@NOT_ENGLISH");
+
+  const noContent = study.parseStudyOutput("@@NO_CONTENT", true, { localArticleText });
+  assert.strictEqual(noContent.flags.has("NO_CONTENT"), true);
+  assert.strictEqual(noContent.sections.ARTICLE, undefined);
+  assert.strictEqual(study.mergeLocalStudyArticle("@@NO_CONTENT", localArticleText), "@@NO_CONTENT");
 }
 
 function testCacheKey() {

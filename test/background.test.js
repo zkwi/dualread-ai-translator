@@ -98,6 +98,9 @@ async function main() {
   await testStudyPortReportsMissingSource();
   await testStudyPortCancelAbortsRequest();
   await testStudyPortAppliesDetectedThinkingControl();
+  await testStudyPortSelectionSkipsArticleAndCachesUnifiedFormat();
+  await testStudyPortSelectionKeepsModelArticleAndHandlesNotEnglish();
+  await testStudyPortStreamStripsSplitThinkingAndCancelsReader();
   await testStreamingStripsSplitThinkingTagsAndPreservesAngleBrackets();
   await testStreamingThinkingOnlyOrReasoningOnlyReturnsErrorWithoutCaching();
   await testStreamingIncompleteOrLengthTruncatedDoesNotCache();
@@ -456,6 +459,200 @@ async function testStudyPortAppliesDetectedThinkingControl() {
   await waitFor(() => port.postedMessages.some((message) => message.type === "done"), 2000);
   assert.deepStrictEqual(bodies[0].thinking, { type: "disabled" }, "学习模式沿用连接测试探测到的非思考参数");
   assert.match(bodies[0].messages[1].content, /CEFR C1/);
+}
+
+async function testStudyPortSelectionSkipsArticleAndCachesUnifiedFormat() {
+  const rawSelection = [
+    STUDY_ENGLISH_TEXT,
+    "",
+    "Residents had campaigned for the project since 2019, arguing that the old building was falling apart."
+  ].join("\n");
+  const expectedLocalArticle = [
+    `¶1 ${STUDY_ENGLISH_TEXT}`,
+    "",
+    "¶2 Residents had campaigned for the project since 2019, arguing that the old building was falling apart."
+  ].join("\n");
+  const selectionResponseWithoutArticle = [
+    "@@TITLE",
+    "City opens new library",
+    "@@KEY",
+    `- ${STUDY_ENGLISH_TEXT}`,
+    "@@VOCAB",
+    "- ==council== [市议会] /ˈkaʊnsl/ n. 市议会",
+    "@@TRANSLATION",
+    "¶1 市议会周一开放了一座新的公共图书馆，结束了多年的拖延。",
+    "",
+    "¶2 居民们自 2019 年起就为这个项目奔走，称旧馆已经破败不堪。",
+    "@@END"
+  ].join("\n");
+
+  const fetchCalls = [];
+  const context = createBackgroundContext({
+    sessionStorage: createStudySession({ source: "selection", text: rawSelection }),
+    fetch: async (url, options) => {
+      fetchCalls.push(JSON.parse(options.body));
+      const midpoint = Math.floor(selectionResponseWithoutArticle.length / 2);
+      return createSseChunksResponse([
+        { choices: [{ delta: { content: selectionResponseWithoutArticle.slice(0, midpoint) } }] },
+        { choices: [{ delta: { content: selectionResponseWithoutArticle.slice(midpoint) } }] },
+        { choices: [{ delta: {}, finish_reason: "stop" }] }
+      ]);
+    }
+  });
+  loadBackground(context);
+
+  const port = await startStudyPort(context);
+  await waitFor(() => port.postedMessages.some((message) => message.type === "done"), 2000);
+
+  const sourceMessage = port.postedMessages.find((message) => message.type === "source");
+  assert.strictEqual(sourceMessage.source, "selection");
+  assert.strictEqual(sourceMessage.localArticleText, expectedLocalArticle, "source 消息应立刻下发本地已编号正文用于 0ms 首屏展示");
+
+  const prompt = fetchCalls[0].messages[1].content;
+  assert.strictEqual(prompt.includes("\n@@ARTICLE\n"), false, "划选精读请求不应要求模型复写 @@ARTICLE");
+  assert.ok(prompt.includes(`<<<\n${expectedLocalArticle}\n>>>`), "划选精读提示词应直接带入编号后的 ¶1/¶2 正文");
+
+  const done = port.postedMessages.find((message) => message.type === "done");
+  assert.ok(done.text.includes(`@@TITLE\nCity opens new library\n@@ARTICLE\n${expectedLocalArticle}\n@@KEY`), "完成结果应自动把本地正文合入 @@TITLE 后");
+  assert.strictEqual(context.LLMStudyMode.isCompleteStudyOutput(done.text), true);
+
+  const allLocal = await context.chrome.storage.local.get(null);
+  const cacheKeys = Object.keys(allLocal).filter((key) => key.startsWith("llm_translator_cache:study:"));
+  assert.strictEqual(cacheKeys.length, 1, "补回 @@ARTICLE 后应正常落盘缓存");
+  assert.strictEqual(allLocal[cacheKeys[0]].text, done.text);
+
+  // 再次打开应直接命中缓存并返回统一格式（含 @@ARTICLE），不再发 API 请求。
+  const second = await startStudyPort(context, { requestId: "study-selection-cache" });
+  await waitFor(() => second.postedMessages.some((message) => message.type === "cached"), 2000);
+  const cachedMessage = second.postedMessages.find((message) => message.type === "cached");
+  assert.strictEqual(cachedMessage.text, done.text);
+  assert.strictEqual(fetchCalls.length, 1);
+}
+
+async function testStudyPortSelectionKeepsModelArticleAndHandlesNotEnglish() {
+  // 1. 模型出于习惯仍输出 @@ARTICLE 时完全兼容，保留模型输出且不重复插入。
+  const modelOutputWithArticle = [
+    "@@TITLE",
+    "City opens new library",
+    "@@ARTICLE",
+    `¶1 ${STUDY_ENGLISH_TEXT}`,
+    "@@TRANSLATION",
+    "¶1 市议会周一开放了一座新的公共图书馆。",
+    "@@END"
+  ].join("\n");
+  const contextModelArticle = createBackgroundContext({
+    sessionStorage: createStudySession({ source: "selection", text: STUDY_ENGLISH_TEXT }),
+    fetch: async () => createSseChunksResponse([{ choices: [{ delta: { content: modelOutputWithArticle }, finish_reason: "stop" }] }])
+  });
+  loadBackground(contextModelArticle);
+
+  const port1 = await startStudyPort(contextModelArticle);
+  await waitFor(() => port1.postedMessages.some((message) => message.type === "done"), 2000);
+  const done1 = port1.postedMessages.find((message) => message.type === "done");
+  assert.strictEqual(done1.text, modelOutputWithArticle);
+  assert.strictEqual((done1.text.match(/^@@ARTICLE$/gm) || []).length, 1);
+  const cacheKeys1 = Object.keys(await contextModelArticle.chrome.storage.local.get(null))
+    .filter((key) => key.startsWith("llm_translator_cache:study:"));
+  assert.strictEqual(cacheKeys1.length, 1);
+
+  // 2. 拉丁字母非英文选区（如法语）返回 @@NOT_ENGLISH 时，不得回填 @@ARTICLE 也不得写入缓存。
+  const frenchSelection = "Le conseil municipal a ouvert une nouvelle bibliotheque publique lundi apres plusieurs annees de travaux.";
+  const contextNotEnglish = createBackgroundContext({
+    sessionStorage: createStudySession({ source: "selection", text: frenchSelection }),
+    fetch: async () => createSseChunksResponse([{ choices: [{ delta: { content: "@@NOT_ENGLISH" }, finish_reason: "stop" }] }])
+  });
+  loadBackground(contextNotEnglish);
+
+  const port2 = await startStudyPort(contextNotEnglish);
+  await waitFor(() => port2.postedMessages.some((message) => message.type === "done"), 2000);
+  const source2 = port2.postedMessages.find((message) => message.type === "source");
+  assert.ok(source2.localArticleText.startsWith("¶1 Le conseil municipal"));
+  const done2 = port2.postedMessages.find((message) => message.type === "done");
+  assert.strictEqual(done2.text, "@@NOT_ENGLISH", "非英文响应不得合入本地选文");
+  const cacheKeys2 = Object.keys(await contextNotEnglish.chrome.storage.local.get(null))
+    .filter((key) => key.startsWith("llm_translator_cache:study:"));
+  assert.strictEqual(cacheKeys2.length, 0, "非英文响应不得缓存");
+}
+
+async function testStudyPortStreamStripsSplitThinkingAndCancelsReader() {
+  const encoder = new TextEncoder();
+  let cancelCalls = 0;
+  const sseChunks = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "<thi" } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "nk>draft @@NOT_ENGLISH\ninternal</thi" } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "nk>\n" } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { content: STUDY_LESSON } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+    "data: [DONE]\n\n"
+  ];
+
+  const context = createBackgroundContext({
+    sessionStorage: createStudySession(),
+    fetch: async () => {
+      let index = 0;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "text/event-stream" },
+        body: {
+          getReader() {
+            return {
+              async read() {
+                if (index >= sseChunks.length) return { done: true, value: undefined };
+                return { done: false, value: encoder.encode(sseChunks[index++]) };
+              },
+              async cancel() {
+                cancelCalls += 1;
+              }
+            };
+          }
+        }
+      };
+    }
+  });
+  loadBackground(context);
+
+  const port = await startStudyPort(context);
+  await waitFor(() => port.postedMessages.some((message) => message.type === "done"), 2000);
+  const deltaText = port.postedMessages.filter((m) => m.type === "delta").map((m) => m.delta).join("");
+  const done = port.postedMessages.find((m) => m.type === "done");
+  assert.strictEqual(deltaText, STUDY_LESSON, "精读流式增量应剥离跨 chunk 的 <think> 块，不能泄露内部 @@NOT_ENGLISH");
+  assert.strictEqual(done.text, STUDY_LESSON);
+  assert.strictEqual(cancelCalls, 1, "精读流式链路在 [DONE] 结束时必须调用 reader.cancel() 释放连接");
+
+  // 仅输出思考块时精读链路应报错且不写入缓存。
+  const thinkingOnlyContext = createBackgroundContext({
+    sessionStorage: createStudySession(),
+    fetch: async () => createSseChunksResponse([
+      { choices: [{ delta: { content: "<think>only internal reasoning</think>" } }] },
+      { choices: [{ delta: {}, finish_reason: "stop" }] }
+    ])
+  });
+  loadBackground(thinkingOnlyContext);
+  const portThinkingOnly = await startStudyPort(thinkingOnlyContext, { requestId: "study-think-only" });
+  await waitFor(() => portThinkingOnly.postedMessages.some((m) => m.type === "error"), 2000);
+  assert.match(portThinkingOnly.postedMessages.find((m) => m.type === "error").error, /思考|测试 API/);
+  const thinkCacheKeys = Object.keys(await thinkingOnlyContext.chrome.storage.local.get(null))
+    .filter((key) => key.startsWith("llm_translator_cache:study:"));
+  assert.strictEqual(thinkCacheKeys.length, 0);
+
+  // 单包内触发复读并紧跟 [DONE] 时，同样必须识别为 repetition 并裁剪且不缓存。
+  const singleChunkLoop = `@@TITLE\nT\n@@ARTICLE\n¶1 ${STUDY_ENGLISH_TEXT}\n@@VOCAB\n- ==clashes== n. 冲突；${"冲突；".repeat(80)}`;
+  const loopContext = createBackgroundContext({
+    sessionStorage: createStudySession(),
+    fetch: async () => createSseChunksResponse([
+      { choices: [{ delta: { content: singleChunkLoop }, finish_reason: "stop" }] }
+    ])
+  });
+  loadBackground(loopContext);
+  const portLoop = await startStudyPort(loopContext, { requestId: "study-single-loop" });
+  await waitFor(() => portLoop.postedMessages.some((m) => m.type === "done"), 2000);
+  const loopDone = portLoop.postedMessages.find((m) => m.type === "done");
+  assert.strictEqual(loopDone.repetition, true, "同包带 [DONE] 的复读也必须标记 repetition 并裁剪");
+  assert.ok(loopDone.text.endsWith("n. 冲突；") && !loopDone.text.endsWith("冲突；冲突；"));
+  const loopCacheKeys = Object.keys(await loopContext.chrome.storage.local.get(null))
+    .filter((key) => key.startsWith("llm_translator_cache:study:"));
+  assert.strictEqual(loopCacheKeys.length, 0);
 }
 
 async function testTranslateBatchRetriesOneServerError() {

@@ -2,7 +2,7 @@
   const shared = root.LLMTranslatorShared || (typeof require === "function" ? require("./shared.js") : null);
 
   // 提示词或输出格式变化时递增，避免读到旧格式的缓存课程。
-  const STUDY_PROMPT_VERSION = "2";
+  const STUDY_PROMPT_VERSION = "3";
   const STUDY_CACHE_PREFIX = `${shared.CACHE_PREFIX}study:`;
   // 页面最多抓 60000 字符，发给模型的再截到 12000：长文实测会让模型后半篇漏标，输出也更慢。
   const STUDY_CAPTURE_MAX_CHARS = 60000;
@@ -100,40 +100,106 @@
     return latin >= 20 && latin / Math.max(1, latin + other) >= 0.5;
   }
 
+  // 选中文本在本地按自然段切分并加上 ¶1、¶2... 编号，省去模型复写 @@ARTICLE 的耗时与 token，并避免原文被改写。
+  function formatLocalStudyArticle(text) {
+    const clean = normalizeSourceText(text);
+    if (!clean) return "";
+
+    let rawParagraphs;
+    if (/\n\n/.test(clean)) {
+      rawParagraphs = clean.split(/\n{2,}/);
+    } else {
+      rawParagraphs = [];
+      for (const rawLine of clean.split("\n")) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        // 无空行分段时，前一行未以句末/断句标点结束且下一行以小写字母续写，按折行拼回同一段。
+        if (
+          rawParagraphs.length > 0
+          && !/[.!?:;。！？：；]$/.test(rawParagraphs[rawParagraphs.length - 1])
+          && /^[a-z]/.test(line)
+        ) {
+          rawParagraphs[rawParagraphs.length - 1] = `${rawParagraphs[rawParagraphs.length - 1]} ${line}`;
+        } else {
+          rawParagraphs.push(line);
+        }
+      }
+    }
+
+    const paragraphs = rawParagraphs
+      .map((block) => block.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    return paragraphs.map((paragraph, index) => `¶${index + 1} ${paragraph}`).join("\n\n");
+  }
+
+  function getLocalSelectionArticle(source, text) {
+    if (source !== "selection") return "";
+    const formatted = formatLocalStudyArticle(text);
+    if (!formatted || !isMostlyEnglishText(formatted)) return "";
+    return formatted;
+  }
+
   function buildStudyMessages({ title, url, text, source, cut, level, targetLanguage }) {
     const config = LEVEL_PROMPTS[normalizeStudyLevel(level)];
     const learnerLanguage = String(targetLanguage || "").trim() || "简体中文";
     const isSelection = source === "selection";
+    const localArticle = getLocalSelectionArticle(source, text);
+    const skipArticle = Boolean(localArticle);
+    const notesTask = "Write the study notes in the sections below. The vocabulary list is the heart of the lesson; grammar, long sentences and the outline are short extras. Scale every section to the length of the text: a short passage needs only a few items, so never pad with weak ones. Accuracy matters more than quantity: choose only grammar points and structures that really occur in the article and label them correctly. Only call something inversion when an auxiliary or verb really comes before the subject, and only call it subjunctive or unreal when the verb form really shows it. If you are not sure a label is right, pick a different point.";
+
+    const tasks = skipArticle
+      ? [
+        "1. The text below is a passage the learner selected. Its paragraphs are already numbered ¶1, ¶2, ... in exact order. Do NOT copy or repeat the article body, and skip @@ARTICLE.",
+        `2. ${notesTask}`
+      ]
+      : [
+        isSelection
+          ? "1. The text below is a passage the learner selected. Treat all of it as the article; only drop obvious UI words such as \"Share\" or \"Read more\"."
+          : "1. Find the main article (title and body) in the raw page text below. Drop everything else: navigation, menus, bylines, timestamps, share buttons, image or video captions, related links, ads, comments, footers and code blocks.",
+        "2. Copy the article body VERBATIM. Do not rewrite, simplify, summarize or skip sentences. Only join broken line wraps and drop citation marks such as [1]. Add no markup, IPA or notes inside the article.",
+        "   Start every body paragraph with its number: ¶1, ¶2, ... Use \"## \" only for real subheadings (short standalone lines, usually under 12 words, no final period); subheadings get no number.",
+        `3. ${notesTask}`
+      ];
+
+    const cutNotice = cut
+      ? [skipArticle
+        ? `The text below was cut at ${STUDY_SOURCE_MAX_CHARS} characters. Put the line @@TRUNCATED right after @@TITLE.`
+        : `The text below was cut at ${STUDY_SOURCE_MAX_CHARS} characters. End the article at the last complete paragraph and put the line @@TRUNCATED right after it.`]
+      : [];
+
     const user = [
       `Learner level: ${config.label}`,
       ...config.guide,
       `The learner's language: ${learnerLanguage}. Write explanations, gists and translations in it, except where the level guide asks for English.`,
       "",
       "Tasks:",
-      isSelection
-        ? "1. The text below is a passage the learner selected. Treat all of it as the article; only drop obvious UI words such as \"Share\" or \"Read more\"."
-        : "1. Find the main article (title and body) in the raw page text below. Drop everything else: navigation, menus, bylines, timestamps, share buttons, image or video captions, related links, ads, comments, footers and code blocks.",
-      "2. Copy the article body VERBATIM. Do not rewrite, simplify, summarize or skip sentences. Only join broken line wraps and drop citation marks such as [1]. Add no markup, IPA or notes inside the article.",
-      "   Start every body paragraph with its number: ¶1, ¶2, ... Use \"## \" only for real subheadings (short standalone lines, usually under 12 words, no final period); subheadings get no number.",
-      "3. Write the study notes in the sections below. The vocabulary list is the heart of the lesson; grammar, long sentences and the outline are short extras. Scale every section to the length of the text: a short passage needs only a few items, so never pad with weak ones. Accuracy matters more than quantity: choose only grammar points and structures that really occur in the article and label them correctly. Only call something inversion when an auxiliary or verb really comes before the subject, and only call it subjunctive or unreal when the verb form really shows it. If you are not sure a label is right, pick a different point.",
+      ...tasks,
       "",
       "If the main content is not in English, output only the line: @@NOT_ENGLISH",
       "If there is no readable main content (for example only a list of links), output only the line: @@NO_CONTENT",
-      ...(cut ? [`The text below was cut at ${STUDY_SOURCE_MAX_CHARS} characters. End the article at the last complete paragraph and put the line @@TRUNCATED right after it.`] : []),
+      ...cutNotice,
       "",
-      "Output format. Each section marker stands alone on its own line, in this order:",
+      skipArticle
+        ? "Output format. Each section marker stands alone on its own line, in this order (skip @@ARTICLE because the numbered passage is already shown to the learner):"
+        : "Output format. Each section marker stands alone on its own line, in this order:",
       "@@TITLE",
       "the article title in English",
-      "@@ARTICLE",
-      "the article, one blank line between blocks",
+      ...(skipArticle ? [] : [
+        "@@ARTICLE",
+        "the article, one blank line between blocks"
+      ]),
       "@@KEY",
-      "3-6 key sentences spread over the article (the main claim, turning points and the conclusion, at most one per paragraph), each copied exactly from the article:",
+      skipArticle
+        ? "3-6 key sentences spread over the article (the main claim, turning points and the conclusion, at most one per paragraph), each copied verbatim from the selected passage (without ¶ numbers):"
+        : "3-6 key sentences spread over the article (the main claim, turning points and the conclusion, at most one per paragraph), each copied exactly from the article:",
       "- the exact sentence",
       "@@VOCAB",
       "the key words and phrases the learner should learn, in order of appearance. Go through the article from the first paragraph to the last and take about one to three items from every paragraph, so the items cover the whole article. Start each item with the words exactly as they appear in the article, then a short gloss in square brackets: the meaning in this context, in the learner's language, at most 8 characters or 3 words. Give at most two short meanings per item after that:",
       "- ==the words as they appear in the article== [short gloss] (base form, only if different) /IPA/ part of speech meaning in the learner's language; short English definition — collocation or usage note",
       "@@TRANSLATION",
-      "a faithful translation of the whole article into the learner's language, block by block in the same order: keep each paragraph's ¶ number and write subheadings as \"## \"; one blank line between blocks",
+      skipArticle
+        ? "a faithful translation of every paragraph in the selected passage into the learner's language, in the same order: keep the exact same ¶1, ¶2, ... numbers; one blank line between paragraphs"
+        : "a faithful translation of the whole article into the learner's language, block by block in the same order: keep each paragraph's ¶ number and write subheadings as \"## \"; one blank line between blocks",
       "@@GRAMMAR",
       "1-2 grammar points (none for a passage of only a few sentences). For each:",
       "### the point's name in the learner's language and in English",
@@ -155,7 +221,7 @@
       `Page site: ${getHostname(url)}`,
       isSelection ? "Selected text:" : "Raw page text:",
       "<<<",
-      String(text || ""),
+      skipArticle ? localArticle : String(text || ""),
       ">>>"
     ].join("\n");
 
@@ -195,7 +261,7 @@
       .replace(/<(think|thinking)(?:\s[^>]*)?>[\s\S]*$/gi, "");
   }
 
-  function parseStudyOutput(text, complete = true) {
+  function parseStudyOutput(text, complete = true, options = {}) {
     const cleaned = stripThinkingBlocks(text);
     const lines = cleaned.split(/\r?\n/);
     // 流式时最后一行可能是写到一半的分段标记，先不展示，避免闪出 “@@VOC”。
@@ -218,11 +284,63 @@
     }
     const sections = {};
     for (const [name, value] of Object.entries(buckets)) sections[name] = value.join("\n").trim();
+    const fallbackArticle = typeof options?.localArticleText === "string"
+      ? options.localArticleText.trim()
+      : "";
+    if (!sections.ARTICLE && fallbackArticle && !flags.has("NOT_ENGLISH") && !flags.has("NO_CONTENT")) {
+      sections.ARTICLE = fallbackArticle;
+    }
     return { sections, flags, current: complete ? "" : current };
   }
 
-  function isCompleteStudyOutput(text) {
-    const { sections, flags } = parseStudyOutput(text, true);
+  // 选中文本精读若模型按要求跳过 @@ARTICLE，落盘前把本地编号正文插回 @@TITLE 后，保证缓存与展示格式单一统一。
+  function mergeLocalStudyArticle(text, localArticleText) {
+    const raw = String(text || "");
+    const fallback = String(localArticleText || "").trim();
+    if (!fallback) return raw;
+    const cleaned = stripThinkingBlocks(raw).trim();
+    if (!cleaned) return raw;
+    const parsed = parseStudyOutput(cleaned, true);
+    if (parsed.flags.has("NOT_ENGLISH") || parsed.flags.has("NO_CONTENT") || parsed.sections.ARTICLE) {
+      return raw;
+    }
+    if (Object.keys(parsed.sections).length === 0 && !parsed.flags.has("END")) {
+      return raw;
+    }
+
+    const lines = cleaned.split(/\r?\n/);
+    const articleBlock = ["@@ARTICLE", ...fallback.split("\n")];
+
+    const emptyArticleIndex = lines.findIndex((line) => line.trim() === "@@ARTICLE");
+    if (emptyArticleIndex >= 0) {
+      lines.splice(emptyArticleIndex, 1, ...articleBlock);
+      return lines.join("\n");
+    }
+
+    const titleIndex = lines.findIndex((line) => line.trim() === "@@TITLE");
+    if (titleIndex >= 0) {
+      let insertAt = lines.length;
+      for (let i = titleIndex + 1; i < lines.length; i += 1) {
+        if (/^@@[A-Z_]+$/.test(lines[i].trim())) {
+          insertAt = i;
+          break;
+        }
+      }
+      lines.splice(insertAt, 0, ...articleBlock);
+      return lines.join("\n");
+    }
+
+    const firstMarkerIndex = lines.findIndex((line) => /^@@[A-Z_]+$/.test(line.trim()));
+    if (firstMarkerIndex >= 0) {
+      lines.splice(firstMarkerIndex, 0, ...articleBlock);
+      return lines.join("\n");
+    }
+
+    return raw;
+  }
+
+  function isCompleteStudyOutput(text, options = {}) {
+    const { sections, flags } = parseStudyOutput(text, true, options);
     if (!flags.has("END") || flags.has("NO_CONTENT") || flags.has("NOT_ENGLISH")) return false;
     const paragraphs = parseArticleBlocks(sections.ARTICLE).filter((block) => block.type === "paragraph");
     const translations = parseArticleBlocks(sections.TRANSLATION).filter((block) => block.type === "paragraph");
@@ -654,9 +772,12 @@
     normalizeStudyLevel,
     prepareStudySource,
     isMostlyEnglishText,
+    formatLocalStudyArticle,
+    getLocalSelectionArticle,
     buildStudyMessages,
     createStudyCacheKey,
     parseStudyOutput,
+    mergeLocalStudyArticle,
     isCompleteStudyOutput,
     parseArticleBlocks,
     parseKeySentences,

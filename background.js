@@ -520,6 +520,7 @@ async function streamStudyLessonToPort(port, message, controller, isConnected) {
 
   let pending = "";
   let flushTimer = null;
+  let emittedFirstDelta = false;
   const flush = () => {
     clearTimeout(flushTimer);
     flushTimer = null;
@@ -540,13 +541,15 @@ async function streamStudyLessonToPort(port, message, controller, isConnected) {
     }
 
     const prepared = LLMStudyMode.prepareStudySource(source.text);
+    const localArticleText = LLMStudyMode.getLocalSelectionArticle(source.source, prepared.text);
     post({
       type: "source",
       title: source.title,
       url: source.url,
       source: source.source,
       chars: source.text.length,
-      cut: prepared.cut
+      cut: prepared.cut,
+      ...(localArticleText ? { localArticleText } : {})
     });
 
     const baseSettings = await getSettings();
@@ -573,10 +576,16 @@ async function streamStudyLessonToPort(port, message, controller, isConnected) {
       level,
       targetLanguage: settings.targetLanguage
     });
-    // 模型每次只吐出一两个 token，攒 80ms 再发，减少几千次跨进程消息。
+    // 首包立即回传降低首字延迟，后续按 80ms 攒包减少跨进程消息。
     const result = await requestStudyLesson(settings, messages, {
       signal: controller.signal,
       onDelta(delta) {
+        if (!delta) return;
+        if (!emittedFirstDelta) {
+          emittedFirstDelta = true;
+          post({ type: "delta", delta });
+          return;
+        }
         pending += delta;
         if (!flushTimer) flushTimer = setTimeout(flush, STUDY_DELTA_FLUSH_MS);
       }
@@ -584,27 +593,36 @@ async function streamStudyLessonToPort(port, message, controller, isConnected) {
     flush();
     if (controller.signal.aborted) return;
 
-    const finished = !result.repetition && result.finishReason !== "length";
-    if (finished && LLMStudyMode.isCompleteStudyOutput(result.text)) {
+    const finalText = localArticleText
+      ? LLMStudyMode.mergeLocalStudyArticle(result.text, localArticleText)
+      : result.text;
+    const finished = !result.repetition && !isTruncatedFinishReason(result.finishReason);
+    if (finished && LLMStudyMode.isCompleteStudyOutput(finalText)) {
       try {
-        await saveStudyCache(cacheKey, result.text, source);
+        await saveStudyCache(cacheKey, finalText, source);
       } catch (error) {
         console.warn("Failed to save study lesson cache:", error);
       }
     }
-    post({ type: "done", text: result.text, finishReason: result.finishReason, repetition: result.repetition });
+    post({ type: "done", text: finalText, finishReason: result.finishReason, repetition: result.repetition });
   } catch (error) {
     clearTimeout(flushTimer);
+    flushTimer = null;
     if (controller.signal.aborted || error?.name === "AbortError") return;
     post({ type: "error", error: error.message || String(error) });
+  } finally {
+    clearTimeout(flushTimer);
+    flushTimer = null;
   }
 }
 
 async function requestStudyLesson(settings, messages, options = {}) {
   const url = LLMTranslatorShared.normalizeChatCompletionsUrl(settings.apiUrl);
+  const thinkingCacheKey = createThinkingControlCacheKey(settings);
+  const streamingKey = `${url}\n${String(settings.model || "").trim().toLowerCase()}`;
   let useMaxTokens = true;
-  let useThinkingControl = true;
-  let stream = true;
+  let useThinkingControl = !(thinkingCacheKey && unsupportedThinkingControlKeys.has(thinkingCacheKey));
+  let stream = !unsupportedStreamingKeys.has(streamingKey);
 
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const body = { model: settings.model, temperature: 0.2, stream, messages };
@@ -612,7 +630,7 @@ async function requestStudyLesson(settings, messages, options = {}) {
     if (useThinkingControl) applyThinkingControl(body, settings);
 
     try {
-      return await sendStudyCompletion(url, settings, body, options);
+      return await sendStudyCompletion(url, settings, body, { ...options, streamingKey });
     } catch (error) {
       const detail = String(error?.responseText || "");
       const badRequest = error?.status === 400 || error?.status === 422;
@@ -622,10 +640,12 @@ async function requestStudyLesson(settings, messages, options = {}) {
         continue;
       }
       if (useThinkingControl && hasThinkingControl(body) && isUnsupportedThinkingControlError(error)) {
+        if (thinkingCacheKey) unsupportedThinkingControlKeys.add(thinkingCacheKey);
         useThinkingControl = false;
         continue;
       }
       if (stream && error?.streamUnsupported === true) {
+        unsupportedStreamingKeys.add(streamingKey);
         stream = false;
         continue;
       }
@@ -684,11 +704,15 @@ async function sendStudyCompletion(url, settings, body, options = {}) {
         }
         throw new Error(t("errorApiMissingContent", [], "API 返回中没有 choices[0].message.content。"));
       }
+      if (body.stream && options.streamingKey) {
+        unsupportedStreamingKeys.add(options.streamingKey);
+      }
       options.onDelta?.(content);
       return { text: content, finishReason: String(data?.choices?.[0]?.finish_reason || ""), repetition: false };
     }
 
     const streamResult = await consumeChatCompletionStream(response, (delta, fullText) => {
+      if (repetition) return;
       touch();
       latestText = fullText;
       options.onDelta?.(delta);
@@ -704,10 +728,21 @@ async function sendStudyCompletion(url, settings, body, options = {}) {
       const reason = chunk?.choices?.[0]?.finish_reason;
       if (reason) finishReason = String(reason);
     });
+    if (repetition) {
+      return {
+        text: stripThinkingTags(LLMStudyMode.trimRepetitionLoop(latestText || streamResult.text)).text,
+        finishReason: "repetition",
+        repetition: true
+      };
+    }
     return { text: streamResult.text, finishReason: finishReason || streamResult.finishReason, repetition: false };
   } catch (error) {
     if (repetition) {
-      return { text: LLMStudyMode.trimRepetitionLoop(latestText), finishReason: "repetition", repetition: true };
+      return {
+        text: stripThinkingTags(LLMStudyMode.trimRepetitionLoop(latestText)).text,
+        finishReason: "repetition",
+        repetition: true
+      };
     }
     if (error?.name === "AbortError" && !options.signal?.aborted && timedOut) {
       const seconds = String(Math.round(idleMs / 1000));

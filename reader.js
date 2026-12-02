@@ -104,6 +104,7 @@ function createParseCache() {
     translationRaw: null,
     translationMap: null,
     completeText: null,
+    completeLocalArticle: null,
     isComplete: false,
     sectionSignature: Object.create(null),
     sectionCounts: Object.create(null),
@@ -336,13 +337,20 @@ function handlePortMessage(message) {
   if (!message || message.requestId !== state.requestId) return;
 
   if (message.type === "source") {
+    const sourceKind = message.source === "selection" ? "selection" : "page";
+    const localArticleText = sourceKind === "selection"
+      ? String(message.localArticleText || "")
+      : "";
     state.source = {
       title: String(message.title || ""),
       url: String(message.url || ""),
-      source: message.source === "selection" ? "selection" : "page",
-      cut: message.cut === true
+      source: sourceKind,
+      cut: message.cut === true,
+      localArticleText
     };
-    scheduleRender();
+    // 划选精读自带已编号正文时立即首屏渲染，不必等 120ms 节流或模型首个 token。
+    if (localArticleText) render();
+    else scheduleRender();
     return;
   }
 
@@ -375,6 +383,7 @@ function handlePortMessage(message) {
   }
 
   if (message.type === "error") {
+    if (message.code === "source-missing") state.source = null;
     state.error = { code: String(message.code || ""), message: String(message.error || "") };
     finish("error");
   }
@@ -491,18 +500,40 @@ function resolveMemoizedLesson(parsed) {
   };
 }
 
+function getLocalArticleText() {
+  return state.source?.source === "selection" ? String(state.source.localArticleText || "") : "";
+}
+
+function isTruncatedFinishReason(reason) {
+  return /^(length|max_tokens)$/i.test(String(reason || "").trim());
+}
+
 function isCurrentStudyComplete() {
-  if (parseCache.completeText !== state.text) {
+  const localArticleText = getLocalArticleText();
+  if (parseCache.completeText !== state.text || parseCache.completeLocalArticle !== localArticleText) {
     parseCache.completeText = state.text;
-    parseCache.isComplete = Study.isCompleteStudyOutput(state.text);
+    parseCache.completeLocalArticle = localArticleText;
+    parseCache.isComplete = Study.isCompleteStudyOutput(state.text, { localArticleText });
   }
   return parseCache.isComplete;
+}
+
+function clearArticleDom() {
+  state.articleNodes = [];
+  if (elements.article.childNodes.length > 0) {
+    elements.article.textContent = "";
+    renderedHtml.delete(elements.article);
+  }
+  setText(elements.title, "");
+  setText(elements.meta, "");
+  setHtml(elements.notices, "");
 }
 
 function render() {
   clearTimeout(state.renderTimer);
   state.renderTimer = null;
-  const parsed = Study.parseStudyOutput(state.text, !isBusy());
+  const localArticleText = getLocalArticleText();
+  const parsed = Study.parseStudyOutput(state.text, !isBusy(), { localArticleText });
   state.lastParsed = parsed;
   const lesson = resolveMemoizedLesson(parsed);
 
@@ -512,6 +543,7 @@ function render() {
   elements.paper.hidden = Boolean(blocking);
   if (blocking) {
     hidePopover();
+    clearArticleDom();
     renderStatePanel(blocking);
     renderStudySections(null, null);
   } else {
@@ -557,6 +589,14 @@ function getBlockingState(parsed, lesson) {
       message: t("studyNoContentHint", [], "可以先在原网页选中想精读的段落，再右键选择「用 AI 学习模式阅读」。")
     };
   }
+  if (state.phase === "error" && state.error?.code === "source-missing") {
+    return {
+      title: t("studySourceMissingTitle", [], "原网页内容已失效"),
+      message: state.error?.message || t("errorUnknown", [], "未知错误"),
+      retry: false,
+      settings: false
+    };
+  }
   const hasArticle = Boolean(lesson?.blocks?.length);
   // 输出格式异常时可能“完成”了却没有正文，给出明确提示，不留一页空白。
   if (state.phase === "done" && !hasArticle) {
@@ -567,12 +607,11 @@ function getBlockingState(parsed, lesson) {
     };
   }
   if (state.phase === "error" && !hasArticle) {
-    const missing = state.error?.code === "source-missing";
     return {
-      title: missing ? t("studySourceMissingTitle", [], "原网页内容已失效") : t("studyErrorTitle", [], "生成失败"),
+      title: t("studyErrorTitle", [], "生成失败"),
       message: state.error?.message || t("errorUnknown", [], "未知错误"),
-      retry: !missing,
-      settings: !missing
+      retry: true,
+      settings: true
     };
   }
   return null;
@@ -834,11 +873,15 @@ function renderNotices(parsed) {
   }
   if (state.repetition) {
     notices.push({ text: t("studyNoticeRepetition", [], "AI 输出出现重复，已自动停止。可以点「重新生成」再试一次。") });
-  } else if (state.phase === "done" && (state.finishReason === "length" || !isCurrentStudyComplete())) {
+  } else if (state.phase === "done" && (isTruncatedFinishReason(state.finishReason) || !isCurrentStudyComplete())) {
     notices.push({ text: t("studyNoticeIncomplete", [], "AI 输出不完整，后面的内容可能缺失。可以点「重新生成」重试。") });
   }
   if (state.phase === "error") {
-    notices.push({ text: `${t("studyErrorTitle", [], "生成失败")}：${state.error?.message || ""}`, error: true });
+    notices.push({
+      text: `${t("studyErrorTitle", [], "生成失败")}：${state.error?.message || ""}`,
+      error: true,
+      settings: state.error?.code !== "source-missing"
+    });
   }
   setHtml(elements.notices, notices.map((notice) => (
     `<p class="notice${notice.error ? " is-error" : ""}">${escapeHtml(notice.text)}`
@@ -1097,7 +1140,7 @@ function renderProgress() {
 function renderFooter() {
   const model = String(state.settings?.model || "").trim();
   const parts = [];
-  if (state.phase === "done" && !state.repetition && state.finishReason !== "length" && isCurrentStudyComplete()) {
+  if (state.phase === "done" && !state.repetition && !isTruncatedFinishReason(state.finishReason) && isCurrentStudyComplete()) {
     const seconds = String(Math.max(1, Math.round((state.finishedAt - state.startedAt) / 1000)));
     parts.push(state.cached
       ? t("studyCachedStatus", [], "来自本地缓存，点「重新生成」可重新请求 AI。")
