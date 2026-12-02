@@ -226,6 +226,13 @@ async function main() {
     await testNestedMainNavigationAndHeaderStayUntranslated(browser);
     await testTranslationAccessibilityRelation(browser);
     await testHundredCardsStayBoundedAcrossRapidRerenders(browser);
+    await testNestedBlockquoteAndListAvoidDuplicateTranslations(browser);
+    await testInlineCodeNotranslateAndEmbeddedControlsExtraction(browser);
+    await testFlexTableCellExplanatoryTableAndMobileRowCard(browser);
+    await testOversizedNonClippedBlockSplitsIntoChunks(browser);
+    await testCachedRefundsBudgetAndSpaRouteResetsBudget(browser);
+    await testAutoDetectNonLatinScriptsDeltaOnlyAndDynamicFallback(browser);
+    await testDeepDomLargePageScrollPerformance(browser);
     await testShowsPageNotice(browser);
   } finally {
     await browser.close();
@@ -2801,22 +2808,32 @@ async function testManualTriggerFlushesFirstBatchQuickly(browser) {
 }
 
 async function testHtmlLangFastPathTrustsDeclaredForeignLanguage(browser) {
-  const page = await createHarnessPage(browser, {
+  // 1) 骨架屏（尚无可见正文）时，依据声明的 lang=en-US 快速通道激活翻译，不误跳过。
+  const skeletonPage = await createHarnessPage(browser, {
+    htmlLang: "en-US",
+    html: `<main id="skeleton-root"></main>`
+  });
+  const skeletonResponse = await skeletonPage.evaluate(() => window.__sendContentMessage({ action: "scan_current_area" }));
+  assert.strictEqual(skeletonResponse.ok, true);
+  assert.notStrictEqual(skeletonResponse.skipped, true, "lang=en 骨架屏不应被判为目标语言页而跳过");
+  await skeletonPage.close();
+
+  // 2) 已有可见中文正文时，即便模板写死 lang=en-US，也应通过抽样复核判定为目标语言页并跳过。
+  const chinesePage = await createHarnessPage(browser, {
     htmlLang: "en-US",
     html: `
       <main>
-        <p>这是一段足够长的中文正文，用来验证语言检测的快速路径会优先信任页面声明的语言属性。</p>
-        <p>第二段中文正文继续增加目标语言字符数量，让旧版采样逻辑稳定地判定这是目标语言页面。</p>
-        <p>第三段中文正文保证目标语言片段数达到旧版判定阈值，从而让本测试在修复前必然失败。</p>
+        <p>这是一段足够长的中文正文，用来验证即使页面模板写死英文语言属性，也会抽样复核实际正文语言。</p>
+        <p>第二段中文正文继续增加目标语言字符数量，确保抽样复核能够稳定识别真实中文站点。</p>
+        <p>第三段中文正文保证目标语言片段数达到判定阈值，防止误激活后错翻中文页面中的零散英文标签。</p>
       </main>
     `
   });
-
-  const response = await page.evaluate(() => window.__sendContentMessage({ action: "scan_current_area" }));
-  assert.strictEqual(response.ok, true);
-  assert.notStrictEqual(response.skipped, true, "lang=en 页面不应被判为目标语言页而跳过");
-
-  await page.close();
+  const chineseResponse = await chinesePage.evaluate(() => window.__sendContentMessage({ action: "scan_current_area" }));
+  assert.strictEqual(chineseResponse.ok, true);
+  assert.strictEqual(chineseResponse.skipped, true, "有可见中文正文时不应因错误 lang=en 跳过抽样复核");
+  assert.strictEqual(chineseResponse.reason, "target-language");
+  await chinesePage.close();
 }
 
 async function testStoppingTranslationClearsImmediateLoadingPlaceholder(browser) {
@@ -3554,15 +3571,378 @@ async function testTranslationSessionLifetime(browser) {
   }
 }
 
+async function testNestedBlockquoteAndListAvoidDuplicateTranslations(browser) {
+  const page = await createHarnessPage(browser, {
+    maxElementsPerScan: 20,
+    html: `
+      <main>
+        <blockquote id="multi-quote">
+          <p id="quote-p1">The first quoted paragraph discusses system latency and caching trade-offs in browser extensions.</p>
+          <p id="quote-p2">The second quoted paragraph explains why parent containers must not duplicate child translations.</p>
+        </blockquote>
+        <ul>
+          <li id="outer-li">
+            <p id="outer-li-p">Outer list item explains the high-level rollout plan for our content script improvements.</p>
+            <ul>
+              <li id="inner-li-1">First nested list item verifies child bullet items receive one clean translation each.</li>
+              <li id="inner-li-2">Second nested list item ensures no duplicate translation wraps the entire parent list item.</li>
+            </ul>
+          </li>
+        </ul>
+        <table><tbody><tr>
+          <td id="nested-td">
+            <p id="td-p1">First explanatory paragraph inside a table cell should be translated cleanly on its own.</p>
+            <p id="td-p2">Second explanatory paragraph inside the same table cell should also translate without duplication.</p>
+          </td>
+        </tr></tbody></table>
+      </main>
+    `
+  });
+
+  const result = await runTranslation(page);
+  const summary = await page.evaluate(() => ({
+    quoteStatus: document.getElementById("multi-quote").dataset.llmTranslatorStatus || "",
+    outerLiStatus: document.getElementById("outer-li").dataset.llmTranslatorStatus || "",
+    nestedTdStatus: document.getElementById("nested-td").dataset.llmTranslatorStatus || "",
+    childDoneIds: ["quote-p1", "quote-p2", "outer-li-p", "inner-li-1", "inner-li-2", "td-p1", "td-p2"]
+      .filter((id) => document.getElementById(id)?.dataset.llmTranslatorStatus === "done"),
+    nestedTranslations: Array.from(document.querySelectorAll(".llm-bilingual-translation"))
+      .filter((node) => !!node.parentElement?.closest(".llm-bilingual-translation")).length,
+    totalTranslations: document.querySelectorAll(".llm-bilingual-translation.is-done").length
+  }));
+
+  assert.strictEqual(summary.quoteStatus, "", "Parent blockquote with readable paragraphs must not translate as an aggregate.");
+  assert.strictEqual(summary.outerLiStatus, "", "Parent li with readable child blocks must not translate as an aggregate.");
+  assert.strictEqual(summary.nestedTdStatus, "", "Parent td with readable child paragraphs must not translate as an aggregate.");
+  assert.deepStrictEqual(
+    summary.childDoneIds,
+    ["quote-p1", "quote-p2", "outer-li-p", "inner-li-1", "inner-li-2", "td-p1", "td-p2"]
+  );
+  assert.strictEqual(summary.nestedTranslations, 0);
+  assert.strictEqual(summary.totalTranslations, 7);
+  assert.strictEqual(result.requestCount, 7);
+  await page.close();
+}
+
+async function testInlineCodeNotranslateAndEmbeddedControlsExtraction(browser) {
+  const page = await createHarnessPage(browser, {
+    maxElementsPerScan: 6,
+    html: `
+      <main>
+        <article>
+          <p id="code-para">
+            Call <code>fetchData($1)</code> with <kbd>Ctrl+K</kbd> and <span translate="no">DualReadAI</span>
+            <button type="button">Copy</button>
+            <svg width="10" height="10"><title>IconLabel</title></svg>
+            <ruby>Kanji<rt>furigana</rt><rp>(</rp></ruby>
+            to load results cleanly.
+          </p>
+          <p id="plain-para">Ordinary prose paragraph without any inline code stays completely unchanged.</p>
+        </article>
+      </main>
+    `
+  });
+
+  await page.evaluate(() => {
+    window.__mockTranslateOverride = (text) => {
+      if (text.includes("⟦KEEP_0⟧")) {
+        return "调用 [KEEP_0] 配合 ⟦ KEEP_1 ⟧ 与 【KEEP_2】 加载结果。";
+      }
+      return `普通译文：${text}`;
+    };
+  });
+
+  const result = await runTranslation(page);
+  const summary = await page.evaluate(() => ({
+    codeTranslation: document.getElementById("code-para").nextElementSibling?.textContent || "",
+    plainTranslation: document.getElementById("plain-para").nextElementSibling?.textContent || ""
+  }));
+
+  const codeRequest = result.requestedTexts.find((text) => text.includes("⟦KEEP_0⟧")) || "";
+  const plainRequest = result.requestedTexts.find((text) => text.includes("Ordinary prose paragraph")) || "";
+
+  assert.match(codeRequest, /⟦KEEP_0⟧.*⟦KEEP_1⟧.*⟦KEEP_2⟧/);
+  assert.doesNotMatch(codeRequest, /Copy|IconLabel|furigana|\(/);
+  assert.strictEqual(summary.codeTranslation, "调用 fetchData($1) 配合 Ctrl+K 与 DualReadAI 加载结果。");
+  assert.strictEqual(plainRequest, "Ordinary prose paragraph without any inline code stays completely unchanged.");
+  assert.doesNotMatch(plainRequest, /KEEP_/);
+  assert.strictEqual(summary.plainTranslation, "普通译文：Ordinary prose paragraph without any inline code stays completely unchanged.");
+  await page.close();
+}
+
+async function testFlexTableCellExplanatoryTableAndMobileRowCard(browser) {
+  const page = await createHarnessPage(browser, {
+    viewport: { width: 390, height: 844 },
+    maxElementsPerScan: 10,
+    html: `
+      <main>
+        <table id="doc-table" style="width:100%">
+          <tbody>
+            <tr id="doc-row">
+              <td><code>apiTimeoutMs</code></td>
+              <td id="flex-td" style="display:flex;flex-direction:row;align-items:center;gap:8px">
+                Controls how long the extension waits before aborting a stalled network request safely.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="row" style="width:340px">
+          <div class="col">
+            <p id="mobile-row-card">This compact mobile card sits inside a Bootstrap row container and should still translate.</p>
+            <a href="/details">Details</a>
+          </div>
+        </div>
+      </main>
+    `
+  });
+
+  const result = await runTranslation(page);
+  const summary = await page.evaluate(() => ({
+    flexTdParent: document.querySelector("#flex-td .llm-bilingual-translation")?.parentElement?.id || "",
+    invalidTableParents: Array.from(document.querySelectorAll(".llm-bilingual-translation"))
+      .filter((node) => ["TR", "TBODY", "THEAD", "TFOOT", "TABLE"].includes(node.parentElement?.tagName)).length,
+    mobileCardTranslated: document.getElementById("mobile-row-card")?.dataset.llmTranslatorStatus === "done",
+    codeCellTranslated: !!document.querySelector("#doc-row td:first-child .llm-bilingual-translation")
+  }));
+
+  assert.strictEqual(summary.flexTdParent, "flex-td", "display:flex td must keep translation inside the cell.");
+  assert.strictEqual(summary.invalidTableParents, 0, "Translation nodes must never be inserted directly into tr/table.");
+  assert.strictEqual(summary.codeCellTranslated, false, "Short code-only table cells should remain untranslated.");
+  assert.strictEqual(summary.mobileCardTranslated, true, "Mobile .row card prose must not be misclassified as a dense table row.");
+  assert.strictEqual(result.requestCount, 2);
+  await page.close();
+}
+
+async function testOversizedNonClippedBlockSplitsIntoChunks(browser) {
+  const sentences = Array.from({ length: 18 }, (_, index) => (
+    `Sentence ${index + 1} explains how long non-clipped posts should split cleanly across sentence boundaries without being dropped.`
+  ));
+  const longText = `${sentences.slice(0, 9).join(" ")}\n\n${sentences.slice(9).join(" ")}`;
+
+  const page = await createHarnessPage(browser, {
+    maxTextLength: 600,
+    maxRequestsPerPage: 10,
+    maxCharsPerPage: 20000,
+    html: `
+      <main>
+        <article>
+          <div id="long-tweet" data-testid="tweetText">${longText.replace(/\n\n/g, "<br><br>")}</div>
+        </article>
+      </main>
+    `
+  });
+
+  await page.evaluate(() => {
+    window.__mockTranslateOverride = (text, index) => `[段${index + 1}]${text.slice(0, 18)}`;
+  });
+
+  const result = await runTranslation(page, 1800);
+  const summary = await page.evaluate(() => {
+    const tweet = document.getElementById("long-tweet");
+    const nodes = document.querySelectorAll(".llm-bilingual-translation.is-done");
+    return {
+      status: tweet.dataset.llmTranslatorStatus || "",
+      nodeCount: nodes.length,
+      text: nodes[0]?.textContent || ""
+    };
+  });
+
+  assert.ok(result.requestCount >= 3, `Expected oversized block to split into >= 3 chunks, got ${result.requestCount}`);
+  assert.ok(result.requestedTexts.every((text) => text.length <= 600), "Each chunk request must respect maxTextLength.");
+  assert.strictEqual(summary.status, "done");
+  assert.strictEqual(summary.nodeCount, 1, "Chunked translation should render into a single combined translation node.");
+  assert.match(summary.text, /\[段1\]/);
+  assert.match(summary.text, /\[段2\]/);
+  assert.match(summary.text, /\[段3\]/);
+  await page.close();
+}
+
+async function testCachedRefundsBudgetAndSpaRouteResetsBudget(browser) {
+  const page = await createHarnessPage(browser, {
+    url: "https://spa.example.test/post/1",
+    maxRequestsPerPage: 1,
+    maxCharsPerPage: 1000,
+    cachedResponsesRemaining: 2,
+    html: `
+      <main id="app">
+        <article>
+          <p id="cached-1">First cached paragraph hits local cache and must refund its reserved page budget.</p>
+          <p id="cached-2">Second cached paragraph also hits local cache and leaves budget available for fresh content.</p>
+          <p id="fresh-3">Third paragraph requires a live API call and should still succeed within maxRequestsPerPage=1.</p>
+          <p id="over-budget-4">Fourth paragraph exceeds the remaining budget on the first SPA route.</p>
+        </article>
+      </main>
+    `
+  });
+
+  const firstRoute = await runTranslation(page, 1800);
+  assert.strictEqual(firstRoute.stats.cacheHits, 2, "First two paragraphs should hit cache.");
+  assert.strictEqual(firstRoute.stats.apiRequested, 1, "Third paragraph should use the refunded budget slot.");
+  assert.strictEqual(firstRoute.translationCount, 3, "Both cached paragraphs and one fresh paragraph should render.");
+  assert.ok(firstRoute.stats.skippedBudget >= 1, "Fourth paragraph should hit route budget.");
+
+  // 1) 模拟 SPA 路由切换（pushState + 后台 url_changed 通知），预算应重置且已断开记录被回收。
+  await page.evaluate(async () => {
+    window.history.pushState({}, "", "/post/2");
+    document.getElementById("app").innerHTML = `
+      <article>
+        <p id="route2-p1">New route paragraph should translate after SPA navigation resets the page budget.</p>
+      </article>
+    `;
+    await window.__sendContentMessage({ type: "url_changed", url: window.location.href });
+  });
+  await page.waitForTimeout(1000);
+
+  const secondRoute = await page.evaluate(() => ({
+    route2Status: document.getElementById("route2-p1")?.dataset.llmTranslatorStatus || "",
+    route2Translation: document.querySelector("#route2-p1 + .llm-bilingual-translation.is-done")?.textContent || "",
+    budgetRequests: window.__llmBilingualTranslator.budget.requests,
+    recordCount: window.__llmBilingualTranslator.translationRecordsByKey.size
+  }));
+
+  assert.strictEqual(secondRoute.route2Status, "done", "New SPA route content should translate after budget reset.");
+  assert.match(secondRoute.route2Translation, /测试译文/);
+  assert.strictEqual(secondRoute.budgetRequests, 1, "Budget should reflect only the new SPA route.");
+  assert.strictEqual(secondRoute.recordCount, 1, "Disconnected records from the previous route should be pruned.");
+
+  // 2) 不依赖后台通知，仅靠页面 pushState + DOM 变更也应自动检测路由变化并重置预算。
+  await page.evaluate(() => {
+    window.history.pushState({}, "", "/post/3");
+    document.getElementById("app").innerHTML = `
+      <article>
+        <p id="route3-p1">Third SPA route paragraph should translate purely via location change detection.</p>
+      </article>
+    `;
+  });
+  await page.waitForTimeout(1200);
+
+  const thirdRoute = await page.evaluate(() => ({
+    route3Status: document.getElementById("route3-p1")?.dataset.llmTranslatorStatus || "",
+    budgetRequests: window.__llmBilingualTranslator.budget.requests
+  }));
+  assert.strictEqual(thirdRoute.route3Status, "done", "Direct pushState route change should also reset budget and translate.");
+  assert.strictEqual(thirdRoute.budgetRequests, 1);
+  await page.close();
+}
+
+async function testAutoDetectNonLatinScriptsDeltaOnlyAndDynamicFallback(browser) {
+  const page = await createHarnessPage(browser, {
+    sourceLanguage: "Auto detect",
+    targetLanguage: "简体中文",
+    deltaOnly: true,
+    translateDelayMs: 120,
+    html: `
+      <main style="position:relative;width:1000px;height:900px">
+        <p id="ru-para">Привет, это подробный обзор новой архитектуры браузерного расширения для перевода страниц.</p>
+        <p id="ar-para">هذا نص عربي مفصل يوضح كيفية عمل الترجمة التلقائية للمحتوى متعدد اللغات في المتصفح.</p>
+        <div id="dynamic-slot" style="position:absolute;left:12px;top:620px;width:140px"></div>
+      </main>
+    `
+  });
+
+  const initial = await runTranslation(page, 1200);
+  assert.strictEqual(initial.translationCount, 2, "Auto detect should translate Cyrillic and Arabic with delta-only streaming.");
+  assert.ok(initial.requestedTexts.some((text) => text.includes("Привет")));
+  assert.ok(initial.requestedTexts.some((text) => text.includes("هذا نص عربي")));
+
+  // 动态插入落在固定采样列缝隙中的小段落，scheduleDynamicScan 局部允许选择器兜底不应漏翻。
+  await page.evaluate(() => {
+    const p = document.createElement("p");
+    p.id = "gap-dynamic";
+    p.textContent = "A narrow dynamically inserted paragraph between fixed sample columns should still translate.";
+    document.getElementById("dynamic-slot").appendChild(p);
+  });
+  await page.waitForTimeout(1200);
+
+  const dynamicStatus = await page.evaluate(() => document.getElementById("gap-dynamic")?.dataset.llmTranslatorStatus || "");
+  assert.strictEqual(dynamicStatus, "done", "Dynamic scan should translate nodes inserted between viewport sample columns.");
+  await page.close();
+}
+
+async function testDeepDomLargePageScrollPerformance(browser) {
+  const wrapDeep = (inner, depth) => {
+    let html = inner;
+    for (let i = 0; i < depth; i += 1) {
+      html = `<div class="nest-${i}">${html}</div>`;
+    }
+    return html;
+  };
+  const cards = Array.from({ length: 500 }, (_, index) => wrapDeep(`
+    <article class="deep-card" data-idx="${index}">
+      <p>
+        <span>Deep article paragraph ${index + 1}</span>
+        <span>discusses realistic browser layout cost</span>
+        <span>across deeply nested SPA wrappers</span>
+        <span>and inline formatting elements.</span>
+      </p>
+    </article>
+  `, 16)).join("");
+
+  const page = await createHarnessPage(browser, {
+    countLayoutReads: true,
+    countStyleReads: true,
+    countPrimaryColumnQueries: true,
+    maxElementsPerScan: 12,
+    html: `<main>${cards}</main>`
+  });
+
+  await runTranslation(page, 1400);
+
+  const metrics = await page.evaluate(async () => {
+    window.__rectCalls = 0;
+    window.__styleCalls = 0;
+    window.__primaryColumnQueries = 0;
+    const beforeRequests = window.__mockItems.length;
+
+    // 模拟已译页面上的微滚、鼠标垂直移动与高频悬停/虚拟列表样式变更。
+    window.scrollBy(0, 60);
+    window.dispatchEvent(new MouseEvent("mousemove", { clientY: 100 }));
+    window.dispatchEvent(new MouseEvent("mousemove", { clientY: 260 }));
+    const firstCard = document.querySelector(".deep-card");
+    for (let step = 0; step < 30; step += 1) {
+      firstCard.className = `deep-card hover-${step}`;
+      firstCard.style.transform = `translateY(${step}px)`;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const diagnostics = await window.__sendContentMessage({ action: "get_layout_diagnostics" });
+    return {
+      rectCalls: window.__rectCalls,
+      styleCalls: window.__styleCalls,
+      primaryColumnQueries: window.__primaryColumnQueries,
+      extraRequests: window.__mockItems.length - beforeRequests,
+      scanP95Ms: diagnostics.performance.scanP95Ms
+    };
+  });
+
+  console.log(
+    `deep dom scroll perf: scanP95=${metrics.scanP95Ms}ms rects=${metrics.rectCalls} styles=${metrics.styleCalls} primaryColQueries=${metrics.primaryColumnQueries}`
+  );
+  assert.ok(metrics.scanP95Ms < 50, `Deep DOM scan P95 should stay under 50ms, got ${metrics.scanP95Ms}ms`);
+  assert.ok(metrics.primaryColumnQueries <= 2, `getPrimaryContentColumn should be cached per epoch, got ${metrics.primaryColumnQueries} queries`);
+  assert.ok(metrics.rectCalls < 500, `Deep DOM scroll+mousemove rect reads should stay bounded, got ${metrics.rectCalls}`);
+  assert.ok(metrics.styleCalls < 1200, `Deep DOM scroll+mousemove style reads should stay bounded, got ${metrics.styleCalls}`);
+  await page.close();
+}
+
 async function createHarnessPage(browser, options = {}) {
   const page = await browser.newPage({ viewport: options.viewport || { width: 1000, height: 800 } });
   const bodyStyle = options.bodyStyle || "font:20px Arial;padding:32px";
 
-  await page.setContent(`<!doctype html>
+  const docHtml = `<!doctype html>
     <html>
       <head><meta charset="utf-8"><style>${options.extraCss || ""}</style></head>
       <body style="${bodyStyle}">${options.html || ""}</body>
-    </html>`);
+    </html>`;
+  if (options.url) {
+    await page.route(options.url, (route) => route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: docHtml
+    }));
+    await page.goto(options.url, { waitUntil: "domcontentloaded" });
+  } else {
+    await page.setContent(docHtml);
+  }
 
   if (options.htmlLang) {
     await page.evaluate((htmlLang) => {
@@ -3629,7 +4009,28 @@ async function createHarnessPage(browser, options = {}) {
     });
   }
 
-  await page.evaluate(({ settings, settingsDelayMs, translateDelayMs, failFirstTranslate, translationText }) => {
+  if (options.countPrimaryColumnQueries) {
+    await page.evaluate(() => {
+      window.__primaryColumnQueries = 0;
+      const originalQuerySelector = document.querySelector.bind(document);
+      document.querySelector = (selector, ...rest) => {
+        if (String(selector || "").includes("primaryColumn")) {
+          window.__primaryColumnQueries += 1;
+        }
+        return originalQuerySelector(selector, ...rest);
+      };
+    });
+  }
+
+  await page.evaluate(({
+    settings,
+    settingsDelayMs,
+    translateDelayMs,
+    failFirstTranslate,
+    translationText,
+    cachedResponsesRemaining,
+    deltaOnly
+  }) => {
     const listeners = [];
 
     window.__mockSettings = settings;
@@ -3640,7 +4041,9 @@ async function createHarnessPage(browser, options = {}) {
     window.__maxConcurrentTranslateBatches = 0;
     window.__mockTranslateBatchSizes = [];
     window.__mockTranslateFailuresRemaining = failFirstTranslate ? 1 : 0;
+    window.__mockCachedResponsesRemaining = cachedResponsesRemaining || 0;
     window.__streamRequests = [];
+    window.__portPingCount = 0;
     window.__inflightStreamRequests = 0;
     window.__maxConcurrentStreamRequests = 0;
     window.chrome = {
@@ -3679,6 +4082,10 @@ async function createHarnessPage(browser, options = {}) {
             },
             postMessage(message) {
               if (disconnected) throw new Error("Port is disconnected.");
+              if (message.type === "ping") {
+                window.__portPingCount += 1;
+                return;
+              }
               if (message.type === "cancel") {
                 const timers = pending.get(message.requestId) || [];
                 timers.forEach((timer) => clearTimeout(timer));
@@ -3690,6 +4097,7 @@ async function createHarnessPage(browser, options = {}) {
               if (message.type !== "translate") return;
 
               const item = message.item || {};
+              const requestIndex = window.__mockItems.length;
               window.__streamRequests.push(message);
               window.__mockItems.push(String(item.text || ""));
               window.__mockTranslateBatchSizes.push(1);
@@ -3699,21 +4107,49 @@ async function createHarnessPage(browser, options = {}) {
                 window.__inflightStreamRequests
               );
 
-              const translation = translationText || `测试译文：${String(item.text || "").slice(0, 80)}`;
+              const translation = typeof window.__mockTranslateOverride === "function"
+                ? window.__mockTranslateOverride(String(item.text || ""), requestIndex, item)
+                : (translationText || `测试译文：${String(item.text || "").slice(0, 80)}`);
+
+              if (window.__mockCachedResponsesRemaining > 0) {
+                window.__mockCachedResponsesRemaining -= 1;
+                const timers = [setTimeout(() => {
+                  emit({
+                    type: "cached",
+                    requestId: message.requestId,
+                    runId: message.runId,
+                    id: item.id,
+                    text: translation
+                  });
+                  pending.delete(message.requestId);
+                  window.__inflightStreamRequests = Math.max(0, window.__inflightStreamRequests - 1);
+                }, 0)];
+                pending.set(message.requestId, timers);
+                return;
+              }
+
               const firstDelta = translation.slice(0, Math.max(1, Math.min(5, translation.length)));
               const secondDelta = translation.slice(firstDelta.length);
               const firstDelay = translateDelayMs > 0 ? Math.min(60, Math.max(10, Math.floor(translateDelayMs / 4))) : 0;
               const completeDelay = translateDelayMs > 0 ? translateDelayMs : 0;
               const timers = [];
               timers.push(setTimeout(() => {
-                emit({
-                  type: "delta",
-                  requestId: message.requestId,
-                  runId: message.runId,
-                  id: item.id,
-                  delta: firstDelta,
-                  text: firstDelta
-                });
+                emit(deltaOnly
+                  ? {
+                    type: "delta",
+                    requestId: message.requestId,
+                    runId: message.runId,
+                    id: item.id,
+                    delta: firstDelta
+                  }
+                  : {
+                    type: "delta",
+                    requestId: message.requestId,
+                    runId: message.runId,
+                    id: item.id,
+                    delta: firstDelta,
+                    text: firstDelta
+                  });
               }, firstDelay));
               timers.push(setTimeout(() => {
                 if (window.__mockTranslateFailuresRemaining > 0) {
@@ -3727,14 +4163,22 @@ async function createHarnessPage(browser, options = {}) {
                   });
                 } else {
                   if (secondDelta) {
-                    emit({
-                      type: "delta",
-                      requestId: message.requestId,
-                      runId: message.runId,
-                      id: item.id,
-                      delta: secondDelta,
-                      text: translation
-                    });
+                    emit(deltaOnly
+                      ? {
+                        type: "delta",
+                        requestId: message.requestId,
+                        runId: message.runId,
+                        id: item.id,
+                        delta: secondDelta
+                      }
+                      : {
+                        type: "delta",
+                        requestId: message.requestId,
+                        runId: message.runId,
+                        id: item.id,
+                        delta: secondDelta,
+                        text: translation
+                      });
                   }
                   emit({
                     type: "done",
@@ -3861,7 +4305,9 @@ async function createHarnessPage(browser, options = {}) {
     settingsDelayMs: options.settingsDelayMs || 0,
     translateDelayMs: options.translateDelayMs || 0,
     failFirstTranslate: options.failFirstTranslate === true,
-    translationText: options.translationText || ""
+    translationText: options.translationText || "",
+    cachedResponsesRemaining: options.cachedResponsesRemaining || 0,
+    deltaOnly: options.deltaOnly === true
   });
 
   await page.evaluate(sharedSource);
