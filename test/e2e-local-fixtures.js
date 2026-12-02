@@ -142,6 +142,16 @@ async function main() {
       await testStorageOnChangedHotSyncsPageSettings(browser);
       return;
     }
+    if (process.env.TEST_FILTER === "audit-round3") {
+      await testClearTranslationsAllowsImmediateRetranslationWithoutReload(browser);
+      await testSignificantScrollTranslatesSamplingGapsWhileMicroScrollStaysCheap(browser);
+      await testTightNestedListsAndUntranslatableSemanticChildren(browser);
+      await testInitiallyHiddenAccordionRefreshesTextCacheOnFirstExpand(browser);
+      await testNoSpaceCjkChunkingAndTruncationPreservesKeepPlaceholderPrefix(browser);
+      await testCompactAbsoluteAndEllipsisTableCellAvoidsOverlapAndShortLinkMistranslation(browser);
+      await testDeepDomLargePageScrollPerformance(browser);
+      return;
+    }
     await testPreservesLineBreaksInTweetText(browser);
     await testMultipleTextBlocksUseIndependentStreamRequests(browser);
     await testBatchCharacterLimitDoesNotCombineStreamRequests(browser);
@@ -251,6 +261,12 @@ async function main() {
     await testSelectionCardMultilinePositionRequestIdAndFallbackCopy(browser);
     await testTranslationFirstHiddenRestoresOpacityAndHostCssIsolation(browser);
     await testStorageOnChangedHotSyncsPageSettings(browser);
+    await testClearTranslationsAllowsImmediateRetranslationWithoutReload(browser);
+    await testSignificantScrollTranslatesSamplingGapsWhileMicroScrollStaysCheap(browser);
+    await testTightNestedListsAndUntranslatableSemanticChildren(browser);
+    await testInitiallyHiddenAccordionRefreshesTextCacheOnFirstExpand(browser);
+    await testNoSpaceCjkChunkingAndTruncationPreservesKeepPlaceholderPrefix(browser);
+    await testCompactAbsoluteAndEllipsisTableCellAvoidsOverlapAndShortLinkMistranslation(browser);
   } finally {
     await browser.close();
   }
@@ -4667,6 +4683,435 @@ async function testStorageOnChangedHotSyncsPageSettings(browser) {
     window.__mockItems.some((item) => item.includes("リアルタイム同期"))
   ));
   assert.strictEqual(requestedJapanese, true, "Updated sourceLanguage/targetLanguage via storage.onChanged should translate newly added Japanese text");
+
+  await page.close();
+}
+
+async function testClearTranslationsAllowsImmediateRetranslationWithoutReload(browser) {
+  const page = await createHarnessPage(browser, {
+    html: `
+      <main>
+        <article>
+          <p id="clear-p1">First paragraph explains why clearing translations must also purge element WeakMap records.</p>
+          <p id="clear-p2">Second paragraph verifies starting translation again re-renders every paragraph without reloading.</p>
+        </article>
+      </main>
+    `
+  });
+
+  const firstRun = await runTranslation(page);
+  assert.strictEqual(firstRun.translationCount, 2);
+  assert.strictEqual(firstRun.requestCount, 2);
+
+  await page.evaluate(() => window.__sendContentMessage({ action: "clear_translation" }));
+  const clearedState = await page.evaluate(() => ({
+    translationNodes: document.querySelectorAll(".llm-bilingual-translation").length,
+    markedIds: document.querySelectorAll("[data-llm-translator-id]").length,
+    markedStatuses: document.querySelectorAll("[data-llm-translator-status]").length,
+    ariaDescribedByCount: document.querySelectorAll("[aria-describedby]").length,
+    recordMapSize: window.__llmBilingualTranslator.translationRecordsByKey.size
+  }));
+  assert.strictEqual(clearedState.translationNodes, 0);
+  assert.strictEqual(clearedState.markedIds, 0);
+  assert.strictEqual(clearedState.markedStatuses, 0);
+  assert.strictEqual(clearedState.ariaDescribedByCount, 0);
+  assert.strictEqual(clearedState.recordMapSize, 0);
+
+  // 不刷新页面直接再次点击“开始翻译”，所有曾译段落必须立即重翻并重新挂载译文节点。
+  await page.evaluate(() => window.__sendContentMessage({ action: "start_translation" }));
+  await page.waitForFunction(() => document.querySelectorAll(".llm-bilingual-translation.is-done").length === 2, { timeout: 4000 });
+  const secondRun = await page.evaluate(() => ({
+    p1Status: document.getElementById("clear-p1")?.dataset.llmTranslatorStatus || "",
+    p2Status: document.getElementById("clear-p2")?.dataset.llmTranslatorStatus || "",
+    p1NodeText: document.querySelector("#clear-p1 + .llm-bilingual-translation.is-done")?.textContent || "",
+    p2NodeText: document.querySelector("#clear-p2 + .llm-bilingual-translation.is-done")?.textContent || "",
+    totalNodes: document.querySelectorAll(".llm-bilingual-translation.is-done").length,
+    totalRequests: window.__mockItems.length
+  }));
+  assert.strictEqual(secondRun.p1Status, "done");
+  assert.strictEqual(secondRun.p2Status, "done");
+  assert.match(secondRun.p1NodeText, /测试译文/);
+  assert.match(secondRun.p2NodeText, /测试译文/);
+  assert.strictEqual(secondRun.totalNodes, 2);
+  assert.strictEqual(secondRun.totalRequests, 4, "Retranslating after clear must issue fresh translation requests for previously cleared paragraphs.");
+
+  await page.close();
+}
+
+async function testSignificantScrollTranslatesSamplingGapsWhileMicroScrollStaysCheap(browser) {
+  // 1) 首屏启动后立即触发微滚与 mousemove，不得误取消首屏 deferFullScan 导致采样缝隙漏翻。
+  const firstScreenPage = await createHarnessPage(browser, {
+    viewport: { width: 1000, height: 800 },
+    maxElementsPerScan: 12,
+    bodyStyle: "margin:0;font:16px/1.4 Arial",
+    html: `
+      <main style="position:relative;width:1000px;height:1600px">
+        <p id="top-wide" style="width:760px;margin:24px auto">
+          Opening paragraph sits squarely across the central viewport sample points at the top of the document.
+        </p>
+        <p id="gap-left" style="position:absolute;left:12px;top:360px;width:180px;margin:0">
+          Narrow first-screen sidebar prose sits completely outside the fixed sample columns and relies on deferFullScan.
+        </p>
+        <p id="bottom-wide" style="position:absolute;left:120px;top:620px;width:760px;margin:0">
+          Lower visible paragraph ensures initial sampling already finds candidates before deferFullScan runs.
+        </p>
+      </main>
+    `
+  });
+
+  await firstScreenPage.evaluate(async () => {
+    await window.__sendContentMessage({ action: "start_translation" });
+    // 在 2 帧 deferFullScan 尚未触发前发起微滚（20px < 阈值）与 mousemove，不应取消首屏补扫。
+    window.scrollBy(0, 20);
+    window.dispatchEvent(new MouseEvent("mousemove", { clientY: 120 }));
+    window.dispatchEvent(new MouseEvent("mousemove", { clientY: 280 }));
+  });
+  await firstScreenPage.waitForFunction(
+    () => document.getElementById("gap-left")?.dataset.llmTranslatorStatus === "done",
+    { timeout: 4000 }
+  );
+  assert.strictEqual(
+    await firstScreenPage.evaluate(() => document.getElementById("gap-left")?.dataset.llmTranslatorStatus || ""),
+    "done",
+    "Micro-scroll and mousemove right after start_translation must not cancel initial deferFullScan."
+  );
+  await firstScreenPage.close();
+
+  // 2) 模拟 Hacker News 30 条列表 + 真实向下滚屏大位移：新视口全部条目（含采样缝隙）100% 翻译，随后微滚/悬停保持低开销。
+  const hnRows = Array.from({ length: 30 }, (_, index) => {
+    const rank = index + 1;
+    return `
+      <tr class="athing" id="story-${rank}">
+        <td align="right" class="title" style="width:28px"><span class="rank">${rank}.</span></td>
+        <td class="title" id="hn-title-${rank}" style="padding:8px 4px">
+          <span class="titleline">
+            <a href="https://example.test/story-${rank}">
+              Hacker News story number ${rank} explores compiler optimizations and browser scheduling internals
+            </a>
+          </span>
+        </td>
+      </tr>
+      <tr>
+        <td></td>
+        <td class="subtext" style="font-size:12px;color:#666;padding-bottom:8px">
+          ${100 + rank} points by author${rank} 2 hours ago | ${10 + rank} comments
+        </td>
+      </tr>
+    `;
+  }).join("");
+
+  const hnPage = await createHarnessPage(browser, {
+    viewport: { width: 1200, height: 800 },
+    maxElementsPerScan: 20,
+    maxRequestsPerPage: 80,
+    countLayoutReads: true,
+    countStyleReads: true,
+    countTreeWalker: true,
+    bodyStyle: "margin:0;padding:12px;font:15px/1.35 Arial",
+    html: `<main><table id="hnmain" style="width:100%"><tbody>${hnRows}</tbody></table></main>`
+  });
+
+  await runTranslation(hnPage, 1000);
+  await hnPage.evaluate(() => window.scrollBy(0, Math.round(window.innerHeight * 0.95)));
+  await hnPage.waitForTimeout(900);
+  await hnPage.evaluate(() => window.scrollBy(0, Math.round(window.innerHeight * 0.95)));
+  await hnPage.waitForTimeout(900);
+
+  const hnCoverage = await hnPage.evaluate(() => {
+    const visibleTitles = Array.from(document.querySelectorAll("td[id^='hn-title-']")).filter((cell) => {
+      const rect = cell.getBoundingClientRect();
+      return rect.bottom >= 0 && rect.top <= window.innerHeight;
+    });
+    const missedVisible = visibleTitles
+      .filter((cell) => cell.dataset.llmTranslatorStatus !== "done")
+      .map((cell) => cell.id);
+    const totalDone = document.querySelectorAll("td[id^='hn-title-'][data-llm-translator-status='done']").length;
+    return {
+      visibleCount: visibleTitles.length,
+      missedVisible,
+      totalDone
+    };
+  });
+  assert.ok(hnCoverage.visibleCount >= 4, `Expected visible HN stories after scroll, got ${hnCoverage.visibleCount}`);
+  assert.deepStrictEqual(hnCoverage.missedVisible, [], "All visible HN stories after significant scroll must be translated without sampling gaps.");
+  assert.ok(hnCoverage.totalDone >= 25, `Expected nearly all 30 HN stories translated across scroll, got ${hnCoverage.totalDone}`);
+
+  // 滚屏补扫完成后在同一区域执行微滚（50px < 阈值）+ mousemove，不应触发 TreeWalker 或高额布局读取。
+  const microMetrics = await hnPage.evaluate(async () => {
+    window.__rectCalls = 0;
+    window.__styleCalls = 0;
+    window.__treeWalkerNextCalls = 0;
+    window.scrollBy(0, 50);
+    window.dispatchEvent(new MouseEvent("mousemove", { clientY: 140 }));
+    window.dispatchEvent(new MouseEvent("mousemove", { clientY: 320 }));
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    return {
+      rectCalls: window.__rectCalls,
+      styleCalls: window.__styleCalls,
+      treeWalkerNextCalls: window.__treeWalkerNextCalls
+    };
+  });
+  assert.strictEqual(microMetrics.treeWalkerNextCalls, 0);
+  assert.ok(microMetrics.rectCalls < 400, `Micro-scroll rect reads should stay bounded, got ${microMetrics.rectCalls}`);
+  assert.ok(microMetrics.styleCalls < 800, `Micro-scroll style reads should stay bounded, got ${microMetrics.styleCalls}`);
+
+  await hnPage.close();
+}
+
+async function testTightNestedListsAndUntranslatableSemanticChildren(browser) {
+  const page = await createHarnessPage(browser, {
+    maxElementsPerScan: 24,
+    html: `
+      <main>
+        <ul id="tight-list">
+          <li id="tight-parent">
+            Parent tight list item explains the high-level architecture before listing nested sub-items.
+            <ul id="tight-sublist">
+              <li id="tight-child-1">First nested child item explains streaming token buffering in detail.</li>
+              <li id="tight-child-2">
+                Second nested child item introduces another nested ordered list level.
+                <ol id="tight-grandlist">
+                  <li id="tight-grandchild">Grandchild ordered item confirms multi-level tight lists translate independently.</li>
+                </ol>
+              </li>
+            </ul>
+          </li>
+        </ul>
+        <blockquote id="bq-with-zh-child">
+          This English blockquote contains meaningful prose that must not be suppressed by a Chinese citation paragraph.
+          <p id="bq-zh-child">中文出处标注与参考说明</p>
+        </blockquote>
+        <table><tbody><tr>
+          <td id="td-with-short-link-child">
+            This explanatory table cell describes the configuration option thoroughly alongside a short link note.
+            <p id="td-short-link-child"><a href="/docs">See docs</a></p>
+          </td>
+        </tr></tbody></table>
+      </main>
+    `
+  });
+
+  const result = await runTranslation(page);
+  const summary = await page.evaluate(() => {
+    const parentLi = document.getElementById("tight-parent");
+    const sublist = document.getElementById("tight-sublist");
+    const parentTrans = Array.from(parentLi.children).find((el) => el.classList.contains("llm-bilingual-translation"));
+    const child2 = document.getElementById("tight-child-2");
+    const grandlist = document.getElementById("tight-grandlist");
+    const child2Trans = Array.from(child2.children).find((el) => el.classList.contains("llm-bilingual-translation"));
+    return {
+      tightParentStatus: parentLi.dataset.llmTranslatorStatus || "",
+      tightChild1Status: document.getElementById("tight-child-1").dataset.llmTranslatorStatus || "",
+      tightChild2Status: child2.dataset.llmTranslatorStatus || "",
+      tightGrandchildStatus: document.getElementById("tight-grandchild").dataset.llmTranslatorStatus || "",
+      parentTransText: parentTrans?.textContent || "",
+      parentTransBeforeSublist: !!(parentTrans && sublist && (parentTrans.compareDocumentPosition(sublist) & Node.DOCUMENT_POSITION_FOLLOWING)),
+      child2TransBeforeGrandlist: !!(child2Trans && grandlist && (child2Trans.compareDocumentPosition(grandlist) & Node.DOCUMENT_POSITION_FOLLOWING)),
+      bqStatus: document.getElementById("bq-with-zh-child").dataset.llmTranslatorStatus || "",
+      bqZhChildStatus: document.getElementById("bq-zh-child").dataset.llmTranslatorStatus || "",
+      tdStatus: document.getElementById("td-with-short-link-child").dataset.llmTranslatorStatus || "",
+      tdShortLinkChildStatus: document.getElementById("td-short-link-child").dataset.llmTranslatorStatus || "",
+      totalTranslations: document.querySelectorAll(".llm-bilingual-translation.is-done").length
+    };
+  });
+
+  assert.strictEqual(summary.tightParentStatus, "done", "Tight nested parent <li> must translate.");
+  assert.strictEqual(summary.tightChild1Status, "done", "Tight nested child <li> must translate.");
+  assert.strictEqual(summary.tightChild2Status, "done", "Tight nested middle <li> must translate.");
+  assert.strictEqual(summary.tightGrandchildStatus, "done", "Tight nested grandchild <li> must translate.");
+  assert.strictEqual(summary.parentTransBeforeSublist, true, "Parent <li> translation must be inserted before its direct child <ul>.");
+  assert.strictEqual(summary.child2TransBeforeGrandlist, true, "Middle <li> translation must be inserted before its direct child <ol>.");
+  assert.doesNotMatch(summary.parentTransText, /streaming token buffering/, "Parent <li> extraction must skip nested <ul>/<li> text.");
+  assert.strictEqual(summary.bqStatus, "done", "Blockquote with untranslatable target-language child must still translate.");
+  assert.strictEqual(summary.bqZhChildStatus, "", "Target-language child inside blockquote must stay untranslated.");
+  assert.strictEqual(summary.tdStatus, "done", "Table cell with short-link child must still translate.");
+  assert.strictEqual(summary.tdShortLinkChildStatus, "", "Short-link child inside table cell must stay untranslated.");
+  assert.strictEqual(summary.totalTranslations, 6);
+  assert.strictEqual(result.requestCount, 6);
+
+  await page.close();
+}
+
+async function testInitiallyHiddenAccordionRefreshesTextCacheOnFirstExpand(browser) {
+  const page = await createHarnessPage(browser, {
+    extraCss: `.is-collapsed { display: none; }`,
+    html: `
+      <main>
+        <p id="visible-intro">Visible introduction paragraph starts translation while accordion panels remain collapsed.</p>
+        <section id="accordion-section" class="is-collapsed">
+          <p id="accordion-body">This initially collapsed accordion section becomes visible on first user expansion and must translate.</p>
+        </section>
+        <blockquote id="accordion-quote">
+          <p id="accordion-quote-child" class="is-collapsed">Hidden nested blockquote child must invalidate parent semantic child cache on first reveal.</p>
+        </blockquote>
+        <div id="accordion-tabpanel" role="tabpanel" class="is-collapsed">
+          <p id="accordion-tab-body">Initially hidden ARIA tabpanel content should also translate immediately when revealed.</p>
+        </div>
+      </main>
+    `
+  });
+
+  const initial = await runTranslation(page);
+  assert.strictEqual(initial.translationCount, 1);
+
+  // 首次展开初始隐藏面板（这些目标从未经历“显 -> 隐”，不在 previouslyHiddenAttributeTargets 中）。
+  await page.evaluate(() => {
+    document.getElementById("accordion-section").classList.remove("is-collapsed");
+    document.getElementById("accordion-quote-child").classList.remove("is-collapsed");
+    document.getElementById("accordion-tabpanel").classList.remove("is-collapsed");
+  });
+
+  await page.waitForFunction(() => (
+    document.getElementById("accordion-body")?.dataset.llmTranslatorStatus === "done"
+    && document.getElementById("accordion-quote-child")?.dataset.llmTranslatorStatus === "done"
+    && document.getElementById("accordion-tab-body")?.dataset.llmTranslatorStatus === "done"
+  ), { timeout: 4000 });
+
+  const afterExpand = await page.evaluate(() => ({
+    sectionStatus: document.getElementById("accordion-body")?.dataset.llmTranslatorStatus || "",
+    quoteChildStatus: document.getElementById("accordion-quote-child")?.dataset.llmTranslatorStatus || "",
+    quoteParentStatus: document.getElementById("accordion-quote")?.dataset.llmTranslatorStatus || "",
+    tabBodyStatus: document.getElementById("accordion-tab-body")?.dataset.llmTranslatorStatus || "",
+    totalDone: document.querySelectorAll(".llm-bilingual-translation.is-done").length
+  }));
+  assert.strictEqual(afterExpand.sectionStatus, "done");
+  assert.strictEqual(afterExpand.quoteChildStatus, "done");
+  assert.strictEqual(afterExpand.quoteParentStatus, "", "Parent blockquote should defer to newly revealed child paragraph.");
+  assert.strictEqual(afterExpand.tabBodyStatus, "done");
+  assert.strictEqual(afterExpand.totalDone, 4);
+
+  await page.close();
+}
+
+async function testNoSpaceCjkChunkingAndTruncationPreservesKeepPlaceholderPrefix(browser) {
+  const prefixJapanese = "あ".repeat(198);
+  const clippedPrefixJapanese = "う".repeat(198);
+  const suffixJapanese = "い".repeat(160);
+  const page = await createHarnessPage(browser, {
+    sourceLanguage: "Japanese",
+    targetLanguage: "简体中文",
+    maxTextLength: 200,
+    maxRequestsPerPage: 10,
+    maxCharsPerPage: 20000,
+    html: `
+      <main>
+        <article>
+          <p id="cjk-chunked">${prefixJapanese}<code>SymbolAlpha()</code>${suffixJapanese}</p>
+          <p id="cjk-clipped" style="max-height:36px;overflow:hidden;line-height:24px">${clippedPrefixJapanese}<code>SymbolBeta()</code>${suffixJapanese}</p>
+        </article>
+      </main>
+    `
+  });
+
+  await page.evaluate(() => {
+    window.__mockTranslateOverride = (text) => `译文:${text}`;
+  });
+
+  const result = await runTranslation(page, 1800);
+  const summary = await page.evaluate(() => ({
+    chunkedText: document.querySelector("#cjk-chunked + .llm-bilingual-translation.is-done")?.textContent || "",
+    clippedText: document.querySelector("#cjk-clipped + .llm-bilingual-translation.is-done")?.textContent || "",
+    requestedTexts: window.__mockItems.slice()
+  }));
+
+  // 切块点（200）恰好落在 ⟦KEEP_0⟧（位于索引 198..206）的 "⟦K" 前缀内部：绝不能劈开占位符。
+  const brokenRequests = summary.requestedTexts.filter((text) => (
+    /⟦(?:K(?:E(?:E(?:P(?:_\d*)?)?)?)?)?$/.test(text)
+    || /^(?:K?E?E?P?_\d+|E?E?P?_\d+|E?P?_\d+|P?_\d+|_\d+|\d+)⟧/.test(text)
+  ));
+  assert.deepStrictEqual(
+    brokenRequests,
+    [],
+    `No chunk or truncated request may split a ⟦KEEP_N⟧ placeholder prefix, got: ${JSON.stringify(summary.requestedTexts)}`
+  );
+  assert.ok(
+    summary.requestedTexts.some((text) => text.includes("⟦KEEP_0⟧")),
+    "Chunked CJK text must preserve an intact ⟦KEEP_0⟧ placeholder."
+  );
+  assert.ok(
+    summary.requestedTexts.includes(clippedPrefixJapanese),
+    "Clipped CJK block should truncate cleanly right before ⟦KEEP_0⟧ without leaving a partial prefix."
+  );
+  assert.ok(summary.chunkedText.includes("SymbolAlpha()"), "Restored chunked translation must contain SymbolAlpha().");
+  assert.doesNotMatch(summary.chunkedText, /⟦|⟧|KEEP_/, "Restored chunked translation must not leak placeholder fragments.");
+  assert.ok(summary.clippedText.includes("ううう"), "Clipped CJK block must render its truncated translation.");
+  assert.doesNotMatch(summary.clippedText, /⟦|⟧|KEEP_/, "Truncated clipped translation must not leak partial placeholder prefixes.");
+  assert.ok(result.requestCount >= 3, `Expected >= 3 requests (2+ chunks + 1 clipped), got ${result.requestCount}`);
+
+  await page.close();
+}
+
+async function testCompactAbsoluteAndEllipsisTableCellAvoidsOverlapAndShortLinkMistranslation(browser) {
+  const page = await createHarnessPage(browser, {
+    viewport: { width: 390, height: 844 },
+    maxElementsPerScan: 16,
+    bodyStyle: "margin:0;padding:12px;font:14px/1.4 Arial",
+    html: `
+      <main>
+        <section id="ticket-shelf">
+          <h1 id="ticket-heading">Rick Astley - Event Tickets</h1>
+          <table id="ticket-table" style="width:100%;border-collapse:collapse">
+            <tbody>
+              <tr>
+                <td style="width:56px">May 28</td>
+                <td id="ticket-row-1" style="position:relative;height:20px;padding:4px 0">
+                  <div style="position:absolute;top:4px;left:8px;right:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+                    <div style="display:flex;flex-direction:row;white-space:nowrap;gap:4px">
+                      <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Halifax, United Kingdom · The Piece Hall</div>
+                      <b>·</b>
+                      <a href="javascript:void(0)">View tickets</a>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+              <tr>
+                <td style="width:56px">May 29</td>
+                <td id="ticket-row-2" style="position:relative;height:20px;padding:4px 0">
+                  <div style="position:absolute;top:4px;left:8px;right:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+                    <div style="display:flex;flex-direction:row;white-space:nowrap;gap:4px">
+                      <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Chipping Sodbury, Bristol, United Kingdom · The Ridings</div>
+                      <b>·</b>
+                      <a href="javascript:void(0)">Bandsintown</a>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+        <table id="normal-doc-table" style="width:100%;margin-top:24px">
+          <tbody>
+            <tr>
+              <td><code>timeout</code></td>
+              <td id="normal-explain-cell">
+                Specifies how many milliseconds the extension waits for a streaming translation response before reporting a timeout error.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    `
+  });
+
+  const result = await runTranslation(page);
+  const summary = await page.evaluate(() => ({
+    headingStatus: document.getElementById("ticket-heading")?.dataset.llmTranslatorStatus || "",
+    ticketTranslations: document.querySelectorAll("#ticket-table .llm-bilingual-translation").length,
+    normalCellStatus: document.getElementById("normal-explain-cell")?.dataset.llmTranslatorStatus || "",
+    normalCellTranslationCount: document.querySelectorAll("#normal-explain-cell .llm-bilingual-translation.is-done").length,
+    requestedTexts: window.__mockItems.slice()
+  }));
+
+  assert.strictEqual(summary.headingStatus, "done", "Shelf heading should still translate cleanly.");
+  assert.strictEqual(summary.ticketTranslations, 0, "Compact absolute/ellipsis ticket rows must not receive overlapping inside-cell translations.");
+  assert.strictEqual(
+    summary.requestedTexts.some((text) => /View tickets|Bandsintown/.test(text)),
+    false,
+    "Short action/vendor links inside compact ticket rows must not be mistranslated."
+  );
+  assert.strictEqual(summary.normalCellStatus, "done", "Normal explanatory documentation table cells must continue translating.");
+  assert.strictEqual(summary.normalCellTranslationCount, 1);
+  assert.strictEqual(result.requestCount, 2);
 
   await page.close();
 }

@@ -651,6 +651,7 @@ function isLikelySiteBlocked(text) {
     "robot check",
     "access is temporarily restricted",
     "we detected unusual activity from your device or network",
+    "sorry, we're not able to serve your requests this quickly",
     "sorry, we couldn't find that page",
     "sorry we couldn't find that page"
   ].some((phrase) => normalized.includes(phrase));

@@ -67,6 +67,10 @@ async function main() {
               classification.status = "FAIL";
               classification.issues.push(`${check.id} 局部主题应为 ${check.expectedLocalTheme}，实际为 ${check.localTheme}`);
             }
+            if (!(check.contrastRatio >= 4.5)) {
+              classification.status = "FAIL";
+              classification.issues.push(`${check.id} 译文对比度应 >= 4.5，实际为 ${check.contrastRatio}`);
+            }
           }
 
           const screenshot = `${fixture.key}-${viewport.name}.png`;
