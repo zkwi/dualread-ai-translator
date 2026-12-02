@@ -457,49 +457,58 @@
     return false;
   }
 
-  function isLikelyTargetLanguageText(text, targetLanguage) {
+  function isLikelyTargetLanguageText(text, targetLanguage, sourceLanguage = "") {
     const clean = String(text || "").replace(/\s+/g, " ").trim();
     const target = normalizeTargetLanguageKind(targetLanguage);
     if (!clean || !target) return false;
+    if (isSameScriptCrossLanguage(sourceLanguage, targetLanguage)) return false;
 
-    const han = countMatches(clean, /[\u3400-\u9fff\uf900-\ufaff]/g);
-    const kana = countMatches(clean, /[\u3040-\u30ff]/g);
-    const hangul = countMatches(clean, /[\uac00-\ud7af]/g);
-    const latin = countMatches(clean, /[A-Za-z]/g);
+    const counts = getScriptCounts(clean);
 
     if (target === "zh") {
-      return isDominantScript(han, latin + kana + hangul, 4, 0.35);
+      if (hasJapaneseKanaSignal(counts)) return false;
+      return isDominantScript(counts.han, counts.latin + counts.latinExtended + counts.kana + counts.hangul, 4, 0.35);
     }
 
     if (target === "ja") {
-      return isDominantScript(kana + han, latin + hangul, 4, 0.35);
+      if (!hasJapaneseKanaSignal(counts)) return false;
+      const otherCount = counts.latin + counts.latinExtended + counts.hangul;
+      const minCount = counts.han === 0 && otherCount === 0 ? 3 : 4;
+      return isDominantScript(counts.kana + counts.han, otherCount, minCount, 0.35);
     }
 
     if (target === "ko") {
-      return isDominantScript(hangul, latin + han + kana, 4, 0.35);
+      return isDominantScript(counts.hangul, counts.latin + counts.latinExtended + counts.han + counts.kana, 4, 0.35);
     }
 
     if (target === "en") {
+      if (hasNonEnglishLatinSignal(counts)) return false;
       const words = clean.match(/[A-Za-z][A-Za-z'-]*/g) || [];
-      return words.length >= 4 && latin >= 20 && latin / Math.max(1, latin + han + kana + hangul) >= 0.8;
+      return words.length >= 4
+        && counts.latin >= 20
+        && counts.latin / Math.max(1, counts.latin + counts.latinExtended + counts.han + counts.kana + counts.hangul) >= 0.8;
     }
 
     return false;
   }
 
-  function isLikelyTargetLanguagePage(pageInfo, targetLanguage) {
+  function isLikelyTargetLanguagePage(pageInfo, targetLanguage, sourceLanguage = "") {
     const target = normalizeTargetLanguageKind(targetLanguage);
     if (!target) return false;
 
+    const effectiveSource = sourceLanguage || pageInfo?.sourceLanguage || "";
+    if (isSameScriptCrossLanguage(effectiveSource, targetLanguage)) return false;
+    if (isSameScriptCrossLanguage(pageInfo?.htmlLang || "", targetLanguage)) return false;
+
     const segments = normalizePageLanguageSegments(pageInfo?.segments);
     if (segments.length > 0) {
-      const segmentDecision = isTargetLanguageDominantPageSegments(segments, targetLanguage);
+      const segmentDecision = isTargetLanguageDominantPageSegments(segments, targetLanguage, effectiveSource);
       if (segmentDecision !== null) return segmentDecision;
     }
 
     const text = String(pageInfo?.text || "").trim();
     if (text) {
-      return isLikelyTargetLanguageText(text, targetLanguage);
+      return isLikelyTargetLanguageText(text, targetLanguage, effectiveSource);
     }
 
     return false;
@@ -514,8 +523,9 @@
       .slice(0, 48);
   }
 
-  function isTargetLanguageDominantPageSegments(segments, targetLanguage) {
+  function isTargetLanguageDominantPageSegments(segments, targetLanguage, sourceLanguage = "") {
     const target = normalizeTargetLanguageKind(targetLanguage);
+    if (!target || isSameScriptCrossLanguage(sourceLanguage, targetLanguage)) return false;
     const minTargetUnits = target === "en" ? 80 : 24;
     const minTargetRatio = target === "en" ? 0.55 : 0.3;
     let targetSegments = 0;
@@ -525,8 +535,7 @@
 
     for (const segment of segments) {
       const counts = getScriptCounts(segment);
-      const targetCount = getTargetScriptCount(counts, target);
-      const otherCount = getOtherScriptCount(counts, target);
+      const { targetCount, otherCount } = getSegmentScriptPartition(counts, target);
       const minSegmentUnits = target === "en" ? 20 : 4;
 
       if (targetCount < minSegmentUnits && otherCount < minSegmentUnits) continue;
@@ -556,37 +565,120 @@
   function getScriptCounts(text) {
     return {
       han: countMatches(text, /[\u3400-\u9fff\uf900-\ufaff]/g),
-      kana: countMatches(text, /[\u3040-\u30ff]/g),
+      kana: countMatches(text, /[\u3041-\u3096\u30a1-\u30fa\u30fc]/g),
       hangul: countMatches(text, /[\uac00-\ud7af]/g),
-      latin: countMatches(text, /[A-Za-z]/g)
+      latin: countMatches(text, /[A-Za-z]/g),
+      latinExtended: countMatches(text, /[\u00c0-\u024f\u1e00-\u1eff]/g)
     };
   }
 
-  function getTargetScriptCount(counts, target) {
-    if (target === "zh") return counts.han;
-    if (target === "ja") return counts.kana + counts.han;
-    if (target === "ko") return counts.hangul;
-    if (target === "en") return counts.latin;
-    return 0;
+  function hasJapaneseKanaSignal(counts) {
+    if (counts.kana >= 2 && counts.kana / Math.max(1, counts.han + counts.kana) >= 0.1) return true;
+    return counts.kana >= 3 && counts.han === 0;
   }
 
-  function getOtherScriptCount(counts, target) {
-    if (target === "zh") return counts.latin + counts.kana + counts.hangul;
-    if (target === "ja") return counts.latin + counts.hangul;
-    if (target === "ko") return counts.latin + counts.han + counts.kana;
-    if (target === "en") return counts.han + counts.kana + counts.hangul;
-    return 0;
+  function hasNonEnglishLatinSignal(counts) {
+    const totalLatin = counts.latin + counts.latinExtended;
+    return counts.latinExtended >= 2 && counts.latinExtended / Math.max(1, totalLatin) >= 0.04;
+  }
+
+  function getSegmentScriptPartition(counts, target) {
+    if (target === "zh") {
+      if (hasJapaneseKanaSignal(counts)) {
+        return {
+          targetCount: 0,
+          otherCount: counts.han + counts.kana + counts.latin + counts.latinExtended + counts.hangul
+        };
+      }
+      return {
+        targetCount: counts.han,
+        otherCount: counts.latin + counts.latinExtended + counts.kana + counts.hangul
+      };
+    }
+
+    if (target === "ja") {
+      if (!hasJapaneseKanaSignal(counts)) {
+        return {
+          targetCount: 0,
+          otherCount: counts.han + counts.latin + counts.latinExtended + counts.hangul + counts.kana
+        };
+      }
+      return {
+        targetCount: counts.kana + counts.han,
+        otherCount: counts.latin + counts.latinExtended + counts.hangul
+      };
+    }
+
+    if (target === "ko") {
+      return {
+        targetCount: counts.hangul,
+        otherCount: counts.latin + counts.latinExtended + counts.han + counts.kana
+      };
+    }
+
+    if (target === "en") {
+      if (hasNonEnglishLatinSignal(counts)) {
+        return {
+          targetCount: 0,
+          otherCount: counts.latin + counts.latinExtended + counts.han + counts.kana + counts.hangul
+        };
+      }
+      return {
+        targetCount: counts.latin,
+        otherCount: counts.latinExtended + counts.han + counts.kana + counts.hangul
+      };
+    }
+
+    return { targetCount: 0, otherCount: 0 };
+  }
+
+  function normalizeChineseVariant(language) {
+    const value = String(language || "").trim().toLowerCase();
+    if (!value) return "";
+    if (/^(zh-cn|zh-sg|zh-hans)$/.test(value) || /简体|簡體|simplified/.test(value)) return "zh-hans";
+    if (/^(zh-tw|zh-hk|zh-mo|zh-hant)$/.test(value) || /繁体|繁體|traditional/.test(value)) return "zh-hant";
+    return "";
+  }
+
+  function isAutoLanguage(language) {
+    const value = String(language || "").trim().toLowerCase();
+    return !value || value.includes("auto") || value.includes("自动") || value.includes("自動");
+  }
+
+  function isExplicitNonEnglishLatinLanguage(language) {
+    const value = String(language || "").trim().toLowerCase();
+    if (!value || isAutoLanguage(value)) return false;
+    if (normalizeTargetLanguageKind(value)) return false;
+    return /^(es|fr|de|pt|it|nl|sv|no|da|fi|pl|cs|tr|vi|id|ms|ro|hu|ca|gl|eu|sk|sl|hr)(?:-[a-z]{2})?$/.test(value)
+      || /(spanish|french|german|portuguese|italian|dutch|swedish|norwegian|danish|finnish|polish|czech|turkish|vietnamese|indonesian|malay|romanian|hungarian|catalan|latin)/.test(value)
+      || /西班牙|法语|法語|德语|德語|葡萄牙|意大利|義大利|荷兰|荷蘭|瑞典|挪威|丹麦|丹麥|芬兰|芬蘭|波兰|波蘭|捷克|土耳其|越南|印尼|马来|馬來|罗马尼亚|匈牙利/.test(value);
+  }
+
+  function isSameScriptCrossLanguage(sourceLanguage, targetLanguage) {
+    if (isAutoLanguage(sourceLanguage)) return false;
+
+    const sourceVariant = normalizeChineseVariant(sourceLanguage);
+    const targetVariant = normalizeChineseVariant(targetLanguage);
+    if (sourceVariant && targetVariant && sourceVariant !== targetVariant) {
+      return true;
+    }
+
+    if (normalizeTargetLanguageKind(targetLanguage) === "en" && isExplicitNonEnglishLatinLanguage(sourceLanguage)) {
+      return true;
+    }
+
+    return false;
   }
 
   function normalizeTargetLanguageKind(language) {
     const value = String(language || "").trim().toLowerCase();
     if (!value) return "";
 
-    if (/^(zh|zh-cn|zh-hans|zh-hant|chinese|mandarin)$/.test(value) || /中文|汉语|漢語|简体|簡體|繁体|繁體/.test(value)) {
+    if (/^(zh|zh-cn|zh-tw|zh-hk|zh-sg|zh-hans|zh-hant|chinese|mandarin)$/.test(value) || /中文|汉语|漢語|简体|簡體|繁体|繁體/.test(value)) {
       return "zh";
     }
 
-    if (/^(en|en-us|en-gb|english)$/.test(value) || /英语|英文/.test(value)) {
+    if (/^(en|en-us|en-gb|en-au|en-ca|english)$/.test(value) || /英语|英文/.test(value)) {
       return "en";
     }
 

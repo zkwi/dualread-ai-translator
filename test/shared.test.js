@@ -165,6 +165,106 @@ assert.strictEqual(
   shared.isLikelyTargetLanguageText("这段中文需要翻译成英文。", "English"),
   false
 );
+// 中译日：纯中文（无假名）或仅偶发单假名绝不能误判为日语
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("这是一段纯中文段落，没有任何日文假名，应当翻译成日语。", "Japanese", "简体中文"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("这是讨论一个の字的纯中文段落，不是日语。", "Japanese"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("東京電力福島第一原発の処理水放出について", "Japanese"),
+  true
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("テスト", "Japanese"),
+  true
+);
+// 日译中：高汉字日文含明显假名，不能误判为中文
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("東京電力福島第一原発の処理水放出について", "简体中文", "Japanese"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("日本政府は新しい経済政策を発表しました。", "简体中文"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("新しいモデル評価と背景解説について", "简体中文"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("这是一段中文说明，只是顺带提到了一个の字作为例子，整体仍然是中文。", "简体中文"),
+  true
+);
+// 简繁互译：显式简繁转换不做同脚本跳过
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("这是一段简体中文正文，需要转换成繁体中文。", "繁體中文", "简体中文"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("這是一段繁體中文正文，需要轉換成簡體中文。", "简体中文", "繁體中文"),
+  false
+);
+// 欧语译英：显式非英拉丁语或带变音符拉丁语不能误判为英文
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("Hola mundo, esta es una frase larga sin acentos para probar traduccion.", "English", "Spanish"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("Das ist ein normaler deutscher Satz ohne Umlaute fuer einen Test.", "English", "German"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("Les développeurs créent des applications sécurisées pour répondre aux besoins.", "English"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("The café opened early this morning and served fresh pastries to neighborhood regulars.", "English"),
+  true
+);
+
+assert.strictEqual(
+  shared.isLikelyTargetLanguagePage({
+    htmlLang: "zh-CN",
+    segments: [
+      "这是一段纯中文文章，准备翻译为日语进行阅读。",
+      "第二段同样是完整中文说明，没有任何平假名或片假名。",
+      "第三段继续介绍背景信息，用于验证中译日不会被误判为已是日语。"
+    ]
+  }, "Japanese", "简体中文"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguagePage({
+    htmlLang: "ja",
+    segments: [
+      "東京電力福島第一原発の処理水放出について詳しく解説します。",
+      "日本政府は新しい経済政策と財政支援策を発表しました。",
+      "新しいモデル評価と背景解説について最新状況をまとめました。"
+    ]
+  }, "简体中文", "Japanese"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguagePage({
+    htmlLang: "zh-TW",
+    segments: [
+      "這是一段繁體中文文章正文，介紹最新的產業趨勢與觀察。",
+      "第二段繼續說明細節，確認繁體頁面譯成簡體時不會被跳過。"
+    ]
+  }, "简体中文"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguagePage({
+    htmlLang: "fr",
+    text: "Bonjour tout le monde, ceci est une page en francais qui doit etre traduite en anglais."
+  }, "English"),
+  false
+);
 
 assert.strictEqual(
   shared.isLikelyTargetLanguagePage({ htmlLang: "zh-CN", text: "页面包含少量 English 引用。" }, "简体中文"),
