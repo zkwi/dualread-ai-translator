@@ -632,24 +632,32 @@
     return { targetCount: 0, otherCount: 0 };
   }
 
+  function normalizeLanguageTag(language) {
+    return String(language || "").trim().toLowerCase().replace(/_/g, "-");
+  }
+
   function normalizeChineseVariant(language) {
-    const value = String(language || "").trim().toLowerCase();
+    const value = normalizeLanguageTag(language);
     if (!value) return "";
-    if (/^(zh-cn|zh-sg|zh-hans)$/.test(value) || /简体|簡體|simplified/.test(value)) return "zh-hans";
-    if (/^(zh-tw|zh-hk|zh-mo|zh-hant)$/.test(value) || /繁体|繁體|traditional/.test(value)) return "zh-hant";
+    if (/^zh-hans(?:-(?:[a-z]{2}|\d{3}))?$/.test(value) || /^zh-(?:cn|sg)$/.test(value) || /简体|簡體|simplified/.test(value)) {
+      return "zh-hans";
+    }
+    if (/^zh-hant(?:-(?:[a-z]{2}|\d{3}))?$/.test(value) || /^zh-(?:tw|hk|mo)$/.test(value) || /繁体|繁體|traditional/.test(value)) {
+      return "zh-hant";
+    }
     return "";
   }
 
   function isAutoLanguage(language) {
-    const value = String(language || "").trim().toLowerCase();
+    const value = normalizeLanguageTag(language);
     return !value || value.includes("auto") || value.includes("自动") || value.includes("自動");
   }
 
   function isExplicitNonEnglishLatinLanguage(language) {
-    const value = String(language || "").trim().toLowerCase();
+    const value = normalizeLanguageTag(language);
     if (!value || isAutoLanguage(value)) return false;
     if (normalizeTargetLanguageKind(value)) return false;
-    return /^(es|fr|de|pt|it|nl|sv|no|da|fi|pl|cs|tr|vi|id|ms|ro|hu|ca|gl|eu|sk|sl|hr)(?:-[a-z]{2})?$/.test(value)
+    return /^(es|fr|de|pt|it|nl|sv|no|nb|nn|da|fi|pl|cs|tr|vi|id|ms|ro|hu|ca|gl|eu|sk|sl|hr)(?:-[a-z]{4})?(?:-(?:[a-z]{2}|\d{3}))?$/.test(value)
       || /(spanish|french|german|portuguese|italian|dutch|swedish|norwegian|danish|finnish|polish|czech|turkish|vietnamese|indonesian|malay|romanian|hungarian|catalan|latin)/.test(value)
       || /西班牙|法语|法語|德语|德語|葡萄牙|意大利|義大利|荷兰|荷蘭|瑞典|挪威|丹麦|丹麥|芬兰|芬蘭|波兰|波蘭|捷克|土耳其|越南|印尼|马来|馬來|罗马尼亚|匈牙利/.test(value);
   }
@@ -663,7 +671,13 @@
       return true;
     }
 
-    if (normalizeTargetLanguageKind(targetLanguage) === "en" && isExplicitNonEnglishLatinLanguage(sourceLanguage)) {
+    const sourceKind = normalizeTargetLanguageKind(sourceLanguage);
+    const targetKind = normalizeTargetLanguageKind(targetLanguage);
+    if (sourceKind === "ja" && targetKind === "zh") {
+      return true;
+    }
+
+    if (targetKind === "en" && isExplicitNonEnglishLatinLanguage(sourceLanguage)) {
       return true;
     }
 
@@ -671,22 +685,22 @@
   }
 
   function normalizeTargetLanguageKind(language) {
-    const value = String(language || "").trim().toLowerCase();
+    const value = normalizeLanguageTag(language);
     if (!value) return "";
 
-    if (/^(zh|zh-cn|zh-tw|zh-hk|zh-sg|zh-hans|zh-hant|chinese|mandarin)$/.test(value) || /中文|汉语|漢語|简体|簡體|繁体|繁體/.test(value)) {
+    if (/^zh(?:-(?:hans|hant))?(?:-(?:[a-z]{2}|\d{3}))?$/.test(value) || /^(?:chinese|mandarin)$/.test(value) || /中文|汉语|漢語|简体|簡體|繁体|繁體/.test(value)) {
       return "zh";
     }
 
-    if (/^(en|en-us|en-gb|en-au|en-ca|english)$/.test(value) || /英语|英文/.test(value)) {
+    if (/^en(?:-[a-z]{4})?(?:-(?:[a-z]{2}|\d{3}))?$/.test(value) || value === "english" || /英语|英文/.test(value)) {
       return "en";
     }
 
-    if (/^(ja|ja-jp|japanese)$/.test(value) || /日语|日文|日本語/.test(value)) {
+    if (/^ja(?:-[a-z]{4})?(?:-(?:[a-z]{2}|\d{3}))?$/.test(value) || value === "japanese" || /日语|日文|日本語/.test(value)) {
       return "ja";
     }
 
-    if (/^(ko|ko-kr|korean)$/.test(value) || /韩语|韓語|朝鲜语|朝鮮語|한국어/.test(value)) {
+    if (/^ko(?:-[a-z]{4})?(?:-(?:[a-z]{2}|\d{3}))?$/.test(value) || value === "korean" || /韩语|韓語|朝鲜语|朝鮮語|한국어/.test(value)) {
       return "ko";
     }
 

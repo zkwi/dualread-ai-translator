@@ -199,6 +199,70 @@ assert.strictEqual(
   shared.isLikelyTargetLanguageText("这是一段中文说明，只是顺带提到了一个の字作为例子，整体仍然是中文。", "简体中文"),
   true
 );
+// 显式日译中：纯汉字或仅含单假名的日文标题绝不能误判为中文跳过
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("個人情報保護方針", "简体中文", "Japanese"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("日本の経済", "简体中文", "Japanese"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("設定の変更", "繁體中文", "ja-JP"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("最新の記事", "zh-Hans-CN", "日本語"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("个人信息保护方针与隐私政策说明", "简体中文", "auto"),
+  true
+);
+// BCP 47 完整脚本/区域/下划线标签识别
+assert.strictEqual(shared.normalizeTargetLanguageKind("zh-Hans-CN"), "zh");
+assert.strictEqual(shared.normalizeTargetLanguageKind("zh-Hant-TW"), "zh");
+assert.strictEqual(shared.normalizeTargetLanguageKind("zh-Hant-HK"), "zh");
+assert.strictEqual(shared.normalizeTargetLanguageKind("zh_TW"), "zh");
+assert.strictEqual(shared.normalizeTargetLanguageKind("zh-mo"), "zh");
+assert.strictEqual(shared.normalizeTargetLanguageKind("en-001"), "en");
+assert.strictEqual(shared.normalizeTargetLanguageKind("en_GB"), "en");
+assert.strictEqual(shared.normalizeTargetLanguageKind("ja_JP"), "ja");
+assert.strictEqual(shared.normalizeTargetLanguageKind("ko_KR"), "ko");
+assert.strictEqual(shared.normalizeTargetLanguageKind("es-419"), "");
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("这是一段简体中文正文，需要转换成繁体中文。", "zh-Hant-TW", "zh-Hans-CN"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("這是一段繁體中文正文，需要轉換成簡體中文。", "zh-Hans-CN", "zh_TW"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("這是一段港澳繁體中文正文，需要轉換成簡體中文。", "简体中文", "zh-Hant-HK"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("這是一段澳門繁體中文正文，需要轉換成簡體中文。", "简体中文", "zh-mo"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("这是一段简体中文正文，目标语言也是简体中文。", "zh-Hans-CN", "简体中文"),
+  true
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("這是一段繁體中文正文，目標語言也是繁體中文。", "zh-Hant-HK", "zh_TW"),
+  true
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("Hola mundo, esta es una frase larga sin acentos para probar traduccion.", "en-001", "es-419"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguageText("This paragraph is already written in standard international English.", "en-001", "auto"),
+  true
+);
 // 简繁互译：显式简繁转换不做同脚本跳过
 assert.strictEqual(
   shared.isLikelyTargetLanguageText("这是一段简体中文正文，需要转换成繁体中文。", "繁體中文", "简体中文"),
@@ -263,6 +327,34 @@ assert.strictEqual(
     htmlLang: "fr",
     text: "Bonjour tout le monde, ceci est une page en francais qui doit etre traduite en anglais."
   }, "English"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguagePage({
+    htmlLang: "es-419",
+    text: "Hola a todos, esta pagina esta escrita en espanol latinoamericano y debe traducirse al ingles."
+  }, "en-001"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguagePage({
+    htmlLang: "zh-Hant-HK",
+    segments: [
+      "這是一段繁體中文新聞正文，測試帶脚本子標籤的頁面不會被跳過。",
+      "第二段繼續介紹背景與分析，驗證簡繁轉換正確放行。"
+    ]
+  }, "zh-Hans-CN"),
+  false
+);
+assert.strictEqual(
+  shared.isLikelyTargetLanguagePage({
+    htmlLang: "ja_JP",
+    segments: [
+      "個人情報保護方針について",
+      "会社概要と沿革のご案内",
+      "日本の経済と採用情報一覧"
+    ]
+  }, "简体中文"),
   false
 );
 

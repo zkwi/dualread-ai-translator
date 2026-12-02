@@ -37,9 +37,10 @@ const injectedTabs = new Set();
 const skippedTargetLanguageTabs = new Map();
 let cachedSettings = null;
 let settingsLoadPromise = null;
-let selectionRequestCounter = 0;
+let settingsCacheVersion = 0;
+let lastSelectionRequestId = 0;
 let lastCachePruneAt = 0;
-let cachePrunePromise = null;
+let cacheMutationQueue = Promise.resolve();
 let contextMenuSetupPromise = Promise.resolve();
 const unsupportedThinkingControlKeys = new Set();
 const unsupportedStreamingKeys = new Set();
@@ -599,7 +600,7 @@ async function streamStudyLessonToPort(port, message, controller, isConnected) {
     const finished = !result.repetition && !isTruncatedFinishReason(result.finishReason);
     if (finished && LLMStudyMode.isCompleteStudyOutput(finalText)) {
       try {
-        await saveStudyCache(cacheKey, finalText, source);
+        await saveStudyCache(cacheKey, finalText, source, settings);
       } catch (error) {
         console.warn("Failed to save study lesson cache:", error);
       }
@@ -769,26 +770,78 @@ async function readStudyCache(cacheKey, settings) {
   return null;
 }
 
-async function saveStudyCache(cacheKey, text, source) {
-  const savedAt = Date.now();
-  const index = await loadOrBuildCacheIndex(STUDY_CACHE_INDEX_KEY, isStudyCacheKey);
-  index[cacheKey] = savedAt;
+async function saveStudyCache(cacheKey, text, source, settings = null) {
+  return enqueueCacheMutation(() => saveStudyCacheUnlocked(cacheKey, text, source, settings));
+}
 
-  const entries = Object.entries(index)
-    .map(([key, ts]) => ({ key, savedAt: Number(ts) || 0 }))
-    .sort((a, b) => a.savedAt - b.savedAt);
-  const removeKeys = entries.slice(0, Math.max(0, entries.length - MAX_STUDY_CACHE_ENTRIES)).map((entry) => entry.key);
-  for (const key of removeKeys) {
-    delete index[key];
+async function saveStudyCacheUnlocked(cacheKey, text, source, settings = null) {
+  const effectiveSettings = settings || cachedSettings || DEFAULT_SETTINGS;
+  const cacheSettings = LLMTranslatorShared.normalizeCacheSettings(effectiveSettings);
+  const ttlMs = cacheSettings.cacheTtlDays * 24 * 60 * 60 * 1000;
+
+  const writeStudyPayload = async () => {
+    const savedAt = Date.now();
+    const index = await loadOrBuildCacheIndex(STUDY_CACHE_INDEX_KEY, isStudyCacheKey);
+    const removeKeys = [];
+    const activeEntries = [];
+
+    for (const [key, rawTs] of Object.entries(index)) {
+      if (!isStudyCacheKey(key)) {
+        delete index[key];
+        continue;
+      }
+      if (key === cacheKey) continue;
+      const ts = Number(rawTs);
+      if (!Number.isFinite(ts) || ts + ttlMs < savedAt) {
+        removeKeys.push(key);
+        delete index[key];
+      } else {
+        activeEntries.push({ key, savedAt: ts });
+      }
+    }
+
+    index[cacheKey] = savedAt;
+    activeEntries.push({ key: cacheKey, savedAt });
+
+    if (activeEntries.length > MAX_STUDY_CACHE_ENTRIES) {
+      activeEntries.sort((a, b) => a.savedAt - b.savedAt);
+      const excess = activeEntries
+        .filter((entry) => entry.key !== cacheKey)
+        .slice(0, activeEntries.length - MAX_STUDY_CACHE_ENTRIES);
+      for (const entry of excess) {
+        removeKeys.push(entry.key);
+        delete index[entry.key];
+      }
+    }
+
+    if (removeKeys.length > 0) {
+      await chrome.storage.local.remove(removeKeys);
+    }
+
+    await chrome.storage.local.set({
+      [cacheKey]: { text, savedAt, title: source?.title || "", url: source?.url || "" },
+      [STUDY_CACHE_INDEX_KEY]: index
+    });
+    return index;
+  };
+
+  let index = null;
+  try {
+    index = await writeStudyPayload();
+  } catch (error) {
+    if (!isStorageQuotaError(error)) throw error;
+    lastCachePruneAt = Date.now();
+    await pruneTranslationCacheUnlocked(effectiveSettings, {
+      forceEvict: true,
+      protectedKeys: [cacheKey]
+    });
+    index = await writeStudyPayload();
   }
 
-  await chrome.storage.local.set({
-    [cacheKey]: { text, savedAt, title: source.title, url: source.url },
-    [STUDY_CACHE_INDEX_KEY]: index
+  await enforceStorageBytesLimit(null, null, {
+    protectedKeys: [cacheKey],
+    studyIndex: index
   });
-  if (removeKeys.length > 0) {
-    await chrome.storage.local.remove(removeKeys);
-  }
 }
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -858,6 +911,7 @@ function hasSettingsChange(changes) {
 }
 
 function invalidateSettingsCache() {
+  settingsCacheVersion += 1;
   cachedSettings = null;
   settingsLoadPromise = null;
 }
@@ -871,7 +925,8 @@ async function getSettings() {
     return { ...loaded };
   }
 
-  settingsLoadPromise = (async () => {
+  const version = settingsCacheVersion;
+  const loadPromise = (async () => {
     const settings = await chrome.storage.local.get(DEFAULT_SETTINGS);
     const updates = {};
     if (LLMTranslatorShared.isLegacyDefaultTranslationPrompt(settings.translationPrompt)) {
@@ -891,16 +946,23 @@ async function getSettings() {
     if (Object.keys(updates).length > 0) {
       await chrome.storage.local.set(updates);
     }
-    await LLMTranslatorShared.setUiLanguage(settings.uiLanguage);
-    cachedSettings = { ...settings };
-    return cachedSettings;
+    if (version === settingsCacheVersion) {
+      await LLMTranslatorShared.setUiLanguage(settings.uiLanguage);
+    }
+    if (version === settingsCacheVersion) {
+      cachedSettings = { ...settings };
+    }
+    return { ...settings };
   })();
+  settingsLoadPromise = loadPromise;
 
   try {
-    const loaded = await settingsLoadPromise;
+    const loaded = await loadPromise;
     return { ...loaded };
   } finally {
-    settingsLoadPromise = null;
+    if (settingsLoadPromise === loadPromise) {
+      settingsLoadPromise = null;
+    }
   }
 }
 
@@ -1275,12 +1337,17 @@ async function autoTranslateActiveTabs() {
   return results;
 }
 
+function nextSelectionRequestId() {
+  lastSelectionRequestId = Math.max(lastSelectionRequestId + 1, Date.now() * 1000);
+  return lastSelectionRequestId;
+}
+
 async function translateSelection(tab, selectionText) {
   if (!isInjectableTab(tab)) {
     return { ok: false, error: t("errorUnsupportedTab", [], "当前页面不支持注入脚本。") };
   }
 
-  const requestId = ++selectionRequestCounter;
+  const requestId = nextSelectionRequestId();
   const baseSettings = await getSettings();
   try {
     validateSettings(baseSettings);
@@ -1722,6 +1789,7 @@ async function testApi(settings) {
 
   const detectionKey = LLMTranslatorShared.createThinkingStrategyDetectionKey(testSettings);
   let firstSuccessful = null;
+  let lastThinkingOnlyError = null;
   for (const strategy of THINKING_DETECTION_CANDIDATES) {
     try {
       const result = await requestPlainTranslation({
@@ -1743,12 +1811,17 @@ async function testApi(settings) {
       }
     } catch (error) {
       if (isUnsupportedThinkingControlError(error)) continue;
-      if (firstSuccessful && (error?.thinkingOnly || error?.status === 400 || error?.status === 422)) continue;
+      if (error?.thinkingOnly) {
+        lastThinkingOnlyError = error;
+        continue;
+      }
+      if (firstSuccessful && (error?.status === 400 || error?.status === 422)) continue;
       if (!firstSuccessful) throw error;
     }
   }
 
   if (firstSuccessful) return firstSuccessful;
+  if (lastThinkingOnlyError) throw lastThinkingOnlyError;
 
   throw new Error(t("errorApiRequestGeneric", [], "API 请求失败。"));
 }
@@ -1803,6 +1876,19 @@ function isTranslationCacheKey(key) {
   return value.startsWith(LLMTranslatorShared.CACHE_PREFIX) && !isStudyCacheKey(value);
 }
 
+function enqueueCacheMutation(task) {
+  const run = cacheMutationQueue.catch(() => {}).then(task);
+  cacheMutationQueue = run.catch(() => {});
+  return run;
+}
+
+function isStorageQuotaError(error) {
+  if (!error) return false;
+  const name = String(error.name || "");
+  const message = String(error.message || error || "");
+  return /QuotaExceededError/i.test(name) || /QuotaExceededError|QUOTA_BYTES|quota\s+exceeded/i.test(message);
+}
+
 async function loadOrBuildCacheIndex(indexKey, matcher) {
   const stored = await chrome.storage.local.get(indexKey);
   const existing = stored[indexKey];
@@ -1821,6 +1907,10 @@ async function loadOrBuildCacheIndex(indexKey, matcher) {
 
 async function removeKeysFromCacheIndex(indexKey, keys) {
   if (!keys?.length) return;
+  return enqueueCacheMutation(() => removeKeysFromCacheIndexUnlocked(indexKey, keys));
+}
+
+async function removeKeysFromCacheIndexUnlocked(indexKey, keys) {
   const stored = await chrome.storage.local.get(indexKey);
   const existing = stored[indexKey];
   if (!existing || typeof existing !== "object" || Array.isArray(existing)) return;
@@ -1883,23 +1973,35 @@ async function getCachedResults(settings, items) {
 
 async function saveResultsToCache(settings, items, results) {
   const textById = new Map(items.map((item) => [item.id, item.text]));
-  const updates = {};
-  const savedAt = Date.now();
+  const pendingEntries = [];
 
   for (const result of results) {
     if (!result?.text || result.error) continue;
     const originalText = textById.get(result.id);
     if (!originalText) continue;
 
-    const key = LLMTranslatorShared.createTranslationCacheKey(settings, originalText);
-    updates[key] = {
-      text: result.text,
-      savedAt
-    };
+    pendingEntries.push({
+      key: LLMTranslatorShared.createTranslationCacheKey(settings, originalText),
+      text: result.text
+    });
   }
 
-  const updateKeys = Object.keys(updates);
-  if (updateKeys.length > 0) {
+  if (pendingEntries.length === 0) return;
+  return enqueueCacheMutation(() => saveResultsToCacheUnlocked(settings, pendingEntries));
+}
+
+async function saveResultsToCacheUnlocked(settings, pendingEntries) {
+  const updateKeys = Array.from(new Set(pendingEntries.map((entry) => entry.key)));
+  const writePayload = async () => {
+    const savedAt = Date.now();
+    const updates = {};
+    for (const entry of pendingEntries) {
+      updates[entry.key] = {
+        text: entry.text,
+        savedAt
+      };
+    }
+
     const storedIndex = await chrome.storage.local.get(TRANSLATION_CACHE_INDEX_KEY);
     const existingIndex = storedIndex[TRANSLATION_CACHE_INDEX_KEY];
     if (existingIndex && typeof existingIndex === "object" && !Array.isArray(existingIndex)) {
@@ -1910,29 +2012,47 @@ async function saveResultsToCache(settings, items, results) {
       updates[TRANSLATION_CACHE_INDEX_KEY] = nextIndex;
     }
     await chrome.storage.local.set(updates);
-    await maybePruneTranslationCache(settings);
+  };
+
+  try {
+    await writePayload();
+  } catch (error) {
+    if (!isStorageQuotaError(error)) throw error;
+    lastCachePruneAt = Date.now();
+    await pruneTranslationCacheUnlocked(settings, {
+      forceEvict: true,
+      protectedKeys: updateKeys
+    });
+    await writePayload();
+    return;
   }
+
+  await maybePruneTranslationCacheUnlocked(settings, { protectedKeys: updateKeys });
 }
 
-async function maybePruneTranslationCache(settings) {
-  if (cachePrunePromise) return cachePrunePromise;
+function maybePruneTranslationCache(settings, options = {}) {
+  return enqueueCacheMutation(() => maybePruneTranslationCacheUnlocked(settings, options));
+}
 
+async function maybePruneTranslationCacheUnlocked(settings, options = {}) {
   const now = Date.now();
   if (lastCachePruneAt > 0 && now - lastCachePruneAt < CACHE_PRUNE_INTERVAL_MS) {
     return;
   }
 
   lastCachePruneAt = now;
-  cachePrunePromise = pruneTranslationCache(settings).finally(() => {
-    cachePrunePromise = null;
-  });
-  return cachePrunePromise;
+  await pruneTranslationCacheUnlocked(settings, options);
 }
 
-async function pruneTranslationCache(settings) {
+function pruneTranslationCache(settings, options = {}) {
+  return enqueueCacheMutation(() => pruneTranslationCacheUnlocked(settings, options));
+}
+
+async function pruneTranslationCacheUnlocked(settings, options = {}) {
   const cacheSettings = LLMTranslatorShared.normalizeCacheSettings(settings);
   const now = Date.now();
   const ttlMs = cacheSettings.cacheTtlDays * 24 * 60 * 60 * 1000;
+  const protectedSet = new Set(options.protectedKeys || []);
   const index = await loadOrBuildCacheIndex(TRANSLATION_CACHE_INDEX_KEY, isTranslationCacheKey);
   const removeKeys = [];
   const activeEntries = [];
@@ -1943,79 +2063,196 @@ async function pruneTranslationCache(settings) {
       continue;
     }
     const savedAt = Number(rawSavedAt);
-    if (!Number.isFinite(savedAt) || savedAt + ttlMs < now) {
+    if (!protectedSet.has(key) && (!Number.isFinite(savedAt) || savedAt + ttlMs < now)) {
       removeKeys.push(key);
       delete index[key];
     } else {
-      activeEntries.push({ key, savedAt });
+      activeEntries.push({ key, savedAt: Number.isFinite(savedAt) ? savedAt : now });
     }
   }
 
   if (activeEntries.length > cacheSettings.maxCacheEntries) {
-    activeEntries.sort((a, b) => a.savedAt - b.savedAt);
-    const excess = activeEntries.splice(0, activeEntries.length - cacheSettings.maxCacheEntries);
-    for (const entry of excess) {
-      removeKeys.push(entry.key);
-      delete index[entry.key];
+    activeEntries.sort((a, b) => (a.savedAt - b.savedAt) || (Number(protectedSet.has(a.key)) - Number(protectedSet.has(b.key))));
+    const evictable = activeEntries.filter((entry) => !protectedSet.has(entry.key));
+    const excessCount = Math.min(evictable.length, activeEntries.length - cacheSettings.maxCacheEntries);
+    const excessKeys = new Set(evictable.slice(0, excessCount).map((entry) => entry.key));
+    for (const key of excessKeys) {
+      removeKeys.push(key);
+      delete index[key];
+    }
+    for (let i = activeEntries.length - 1; i >= 0; i -= 1) {
+      if (excessKeys.has(activeEntries[i].key)) {
+        activeEntries.splice(i, 1);
+      }
     }
   }
 
   if (removeKeys.length > 0) {
     await chrome.storage.local.remove(removeKeys);
   }
-  await chrome.storage.local.set({ [TRANSLATION_CACHE_INDEX_KEY]: index });
 
-  await enforceStorageBytesLimit(index, activeEntries);
+  const translationIndexPersisted = await enforceStorageBytesLimit(index, activeEntries, options);
+  if (!translationIndexPersisted) {
+    await chrome.storage.local.set({ [TRANSLATION_CACHE_INDEX_KEY]: index });
+  }
 }
 
-async function enforceStorageBytesLimit(translationIndex, sortedActiveEntries) {
+async function enforceStorageBytesLimit(translationIndex, sortedActiveEntries, options = {}) {
+  const forceEvict = options.forceEvict === true;
   let bytesInUse = await getLocalStorageBytesInUse();
-  if (bytesInUse <= CACHE_BYTES_LIMIT) return;
+  if (!forceEvict && bytesInUse <= CACHE_BYTES_LIMIT) {
+    return false;
+  }
 
-  const entries = [...sortedActiveEntries].sort((a, b) => a.savedAt - b.savedAt);
-  let indexChanged = false;
-  for (let round = 0; round < 10 && bytesInUse > CACHE_BYTES_TARGET && entries.length > 0; round += 1) {
+  const protectedSet = new Set(options.protectedKeys || []);
+  const targetBytes = bytesInUse > CACHE_BYTES_LIMIT
+    ? CACHE_BYTES_TARGET
+    : (bytesInUse > 0 ? Math.min(CACHE_BYTES_TARGET, Math.floor(bytesInUse * 0.8)) : 0);
+  let evictedAny = false;
+  const needsMoreEviction = () => {
+    if (bytesInUse > targetBytes) return true;
+    return forceEvict && targetBytes === 0 && !evictedAny;
+  };
+  const stillOverLimit = () => (forceEvict ? needsMoreEviction() : bytesInUse > CACHE_BYTES_LIMIT);
+
+  const activeTranslationIndex = translationIndex
+    || await loadOrBuildCacheIndex(TRANSLATION_CACHE_INDEX_KEY, isTranslationCacheKey);
+  const entries = (Array.isArray(sortedActiveEntries)
+    ? [...sortedActiveEntries]
+    : Object.entries(activeTranslationIndex).map(([key, savedAt]) => ({ key, savedAt: Number(savedAt) || 0 })))
+    .filter((entry) => isTranslationCacheKey(entry.key) && !protectedSet.has(entry.key))
+    .sort((a, b) => a.savedAt - b.savedAt);
+
+  let translationIndexChanged = false;
+  for (let round = 0; round < 40 && needsMoreEviction() && entries.length > 0; round += 1) {
     const batchSize = Math.max(10, Math.ceil(entries.length * 0.2));
     const victims = entries.splice(0, batchSize).map((entry) => entry.key);
     for (const key of victims) {
-      delete translationIndex[key];
-      indexChanged = true;
+      delete activeTranslationIndex[key];
+      translationIndexChanged = true;
     }
     await chrome.storage.local.remove(victims);
+    evictedAny = true;
     bytesInUse = await getLocalStorageBytesInUse();
   }
-  if (indexChanged) {
-    await chrome.storage.local.set({ [TRANSLATION_CACHE_INDEX_KEY]: translationIndex });
-  }
 
-  if (bytesInUse <= CACHE_BYTES_LIMIT) return;
-
-  const studyIndex = await loadOrBuildCacheIndex(STUDY_CACHE_INDEX_KEY, isStudyCacheKey);
-  const studyEntries = Object.entries(studyIndex)
-    .map(([key, savedAt]) => ({ key, savedAt: Number(savedAt) || 0 }))
-    .sort((a, b) => a.savedAt - b.savedAt);
+  let studyIndex = options.studyIndex || null;
   let studyIndexChanged = false;
-  for (let round = 0; round < 10 && bytesInUse > CACHE_BYTES_TARGET && studyEntries.length > 0; round += 1) {
-    const victims = studyEntries.splice(0, Math.max(1, Math.ceil(studyEntries.length * 0.25))).map((entry) => entry.key);
-    for (const key of victims) {
-      delete studyIndex[key];
-      studyIndexChanged = true;
+  if (stillOverLimit()) {
+    if (!studyIndex) {
+      studyIndex = await loadOrBuildCacheIndex(STUDY_CACHE_INDEX_KEY, isStudyCacheKey);
     }
-    await chrome.storage.local.remove(victims);
-    bytesInUse = await getLocalStorageBytesInUse();
+    const studyEntries = Object.entries(studyIndex)
+      .filter(([key]) => isStudyCacheKey(key) && !protectedSet.has(key))
+      .map(([key, savedAt]) => ({ key, savedAt: Number(savedAt) || 0 }))
+      .sort((a, b) => a.savedAt - b.savedAt);
+    for (let round = 0; round < 40 && needsMoreEviction() && studyEntries.length > 0; round += 1) {
+      const victims = studyEntries.splice(0, Math.max(1, Math.ceil(studyEntries.length * 0.25))).map((entry) => entry.key);
+      for (const key of victims) {
+        delete studyIndex[key];
+        studyIndexChanged = true;
+      }
+      await chrome.storage.local.remove(victims);
+      evictedAny = true;
+      bytesInUse = await getLocalStorageBytesInUse();
+    }
   }
-  if (studyIndexChanged) {
+
+  // 当已知索引耗尽仍超限时，兜底触发一次全量扫描清理孤儿缓存键并重建索引（严格仅限缓存前缀，绝不触碰用户配置）。
+  if (stillOverLimit()) {
+    const all = await chrome.storage.local.get(null);
+    const orphanTranslationEntries = [];
+    const orphanStudyEntries = [];
+
+    for (const key of Object.keys(activeTranslationIndex)) {
+      if (!Object.prototype.hasOwnProperty.call(all, key)) {
+        delete activeTranslationIndex[key];
+        translationIndexChanged = true;
+      }
+    }
+    if (studyIndex) {
+      for (const key of Object.keys(studyIndex)) {
+        if (!Object.prototype.hasOwnProperty.call(all, key)) {
+          delete studyIndex[key];
+          studyIndexChanged = true;
+        }
+      }
+    }
+
+    for (const [key, value] of Object.entries(all)) {
+      if (isTranslationCacheKey(key)) {
+        const savedAt = Number(value?.savedAt) || 0;
+        if (!Object.prototype.hasOwnProperty.call(activeTranslationIndex, key)) {
+          activeTranslationIndex[key] = savedAt;
+          translationIndexChanged = true;
+        }
+        if (!protectedSet.has(key)) {
+          orphanTranslationEntries.push({ key, savedAt });
+        }
+      } else if (isStudyCacheKey(key)) {
+        const savedAt = Number(value?.savedAt) || 0;
+        if (!studyIndex) studyIndex = {};
+        if (!Object.prototype.hasOwnProperty.call(studyIndex, key)) {
+          studyIndex[key] = savedAt;
+          studyIndexChanged = true;
+        }
+        if (!protectedSet.has(key)) {
+          orphanStudyEntries.push({ key, savedAt });
+        }
+      }
+    }
+
+    orphanTranslationEntries.sort((a, b) => a.savedAt - b.savedAt);
+    for (let round = 0; round < 40 && needsMoreEviction() && orphanTranslationEntries.length > 0; round += 1) {
+      const batchSize = Math.max(10, Math.ceil(orphanTranslationEntries.length * 0.2));
+      const victims = orphanTranslationEntries.splice(0, batchSize).map((entry) => entry.key);
+      for (const key of victims) {
+        delete activeTranslationIndex[key];
+        translationIndexChanged = true;
+      }
+      await chrome.storage.local.remove(victims);
+      evictedAny = true;
+      bytesInUse = await getLocalStorageBytesInUse();
+    }
+
+    if (stillOverLimit() && orphanStudyEntries.length > 0) {
+      orphanStudyEntries.sort((a, b) => a.savedAt - b.savedAt);
+      for (let round = 0; round < 40 && needsMoreEviction() && orphanStudyEntries.length > 0; round += 1) {
+        const victims = orphanStudyEntries.splice(0, Math.max(1, Math.ceil(orphanStudyEntries.length * 0.25))).map((entry) => entry.key);
+        for (const key of victims) {
+          if (studyIndex) delete studyIndex[key];
+          studyIndexChanged = true;
+        }
+        await chrome.storage.local.remove(victims);
+        evictedAny = true;
+        bytesInUse = await getLocalStorageBytesInUse();
+      }
+    }
+  }
+
+  let translationIndexPersisted = false;
+  if (translationIndexChanged) {
+    await chrome.storage.local.set({ [TRANSLATION_CACHE_INDEX_KEY]: activeTranslationIndex });
+    translationIndexPersisted = true;
+  }
+  if (studyIndexChanged && studyIndex) {
     await chrome.storage.local.set({ [STUDY_CACHE_INDEX_KEY]: studyIndex });
   }
+  return translationIndexPersisted;
 }
 
-async function clearTranslationCache() {
+function clearTranslationCache() {
+  return enqueueCacheMutation(() => clearTranslationCacheUnlocked());
+}
+
+async function clearTranslationCacheUnlocked() {
   const all = await chrome.storage.local.get(null);
   const cacheKeys = Object.keys(all).filter((key) => key.startsWith(LLMTranslatorShared.CACHE_PREFIX));
   const keysToRemove = [...cacheKeys, TRANSLATION_CACHE_INDEX_KEY, STUDY_CACHE_INDEX_KEY];
   if (keysToRemove.length > 0) {
     await chrome.storage.local.remove(keysToRemove);
   }
+  lastCachePruneAt = 0;
 
   return { ok: true, count: cacheKeys.length };
 }

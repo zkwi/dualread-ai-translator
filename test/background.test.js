@@ -119,6 +119,12 @@ async function main() {
   await testParseTranslationJsonStripsThinkingBlockWithBrackets();
   await testCommandToggleShowsNoticesForErrorSkipAndStop();
   await testCaptureStudySourcePrefersCleanArticleOverMain();
+  await testSelectionRequestIdIsMonotonicAcrossWorkerRestarts();
+  await testConcurrentCacheMutationsPreserveAllIndexedKeys();
+  await testCacheWritesRecoverFromQuotaExceededWithoutDeadlock();
+  await testEnforceStorageBytesLimitProtectsNewKeysAndCleansOrphansWithoutTouchingSettings();
+  await testApiAutoDetectionContinuesWhenFirstCandidateIsThinkingOnly();
+  await testGetSettingsDoesNotWriteStaleSnapshotAfterConcurrentInvalidation();
   console.log("background tests passed");
 }
 
@@ -3738,6 +3744,530 @@ async function testCaptureStudySourcePrefersCleanArticleOverMain() {
   };
   const bodyFallback = context.captureStudySourceInPage(60000, 80);
   assert.strictEqual(bodyFallback.text, "Whole body with header nav footer");
+}
+
+async function testSelectionRequestIdIsMonotonicAcrossWorkerRestarts() {
+  let fakeNow = 1770000000000;
+  const createWorker = () => {
+    const tabMessages = [];
+    const context = createBackgroundContext({
+      fetch: async () => createSseResponse("划词译文"),
+      sendMessage: async (tabId, message) => {
+        tabMessages.push({ tabId, message });
+        return { ok: true };
+      }
+    });
+    const FakeDate = function (...args) {
+      return args.length === 0 ? new Date(fakeNow) : new Date(...args);
+    };
+    FakeDate.now = () => fakeNow;
+    FakeDate.parse = Date.parse;
+    FakeDate.UTC = Date.UTC;
+    FakeDate.prototype = Date.prototype;
+    context.Date = FakeDate;
+    loadBackground(context);
+    return { context, tabMessages };
+  };
+
+  // 同毫秒连续划词也必须严格单调递增，且保持安全整数 number 类型。
+  const worker1 = createWorker();
+  await worker1.context.translateSelection({ id: 91, url: "https://example.com/a" }, "First selection text.");
+  await worker1.context.translateSelection({ id: 91, url: "https://example.com/a" }, "Second selection text.");
+  await worker1.context.translateSelection({ id: 91, url: "https://example.com/a" }, "Third selection text.");
+  const worker1Ids = Array.from(new Set(worker1.tabMessages.map((entry) => entry.message.requestId)));
+  assert.strictEqual(worker1Ids.length, 3);
+  for (const id of worker1Ids) {
+    assert.strictEqual(typeof id, "number");
+    assert.strictEqual(Number.isSafeInteger(id), true);
+  }
+  assert.ok(worker1Ids[0] >= fakeNow * 1000);
+  assert.ok(worker1Ids[1] > worker1Ids[0]);
+  assert.ok(worker1Ids[2] > worker1Ids[1]);
+
+  // 模拟 MV3 Service Worker 空闲回收重启，时间前进后重新加载全新后台实例。
+  fakeNow += 5;
+  const worker2 = createWorker();
+  await worker2.context.translateSelection({ id: 91, url: "https://example.com/a" }, "After restart selection text.");
+  const restartedId = worker2.tabMessages[0].message.requestId;
+  assert.strictEqual(typeof restartedId, "number");
+  assert.strictEqual(Number.isSafeInteger(restartedId), true);
+  assert.ok(restartedId > worker1Ids[2], `SW 重启后的 requestId (${restartedId}) 必须严格大于重启前的最大值 (${worker1Ids[2]})`);
+}
+
+async function testConcurrentCacheMutationsPreserveAllIndexedKeys() {
+  const context = createBackgroundContext();
+  loadBackground(context);
+
+  const settings = await context.getSettings();
+  const keepKey = context.LLMTranslatorShared.createTranslationCacheKey(settings, "Existing cached paragraph.");
+  const staleKey = context.LLMTranslatorShared.createTranslationCacheKey(settings, "Stale cached paragraph.");
+  const studyOldKey = context.LLMStudyMode.createStudyCacheKey(settings, "cet6", "Existing study source text.", "page");
+  const now = Date.now();
+  await context.chrome.storage.local.set({
+    [keepKey]: { text: "已有译文", savedAt: now - 1000 },
+    [staleKey]: { text: "待删译文", savedAt: now - 2000 },
+    llm_translator_cache_index: { [keepKey]: now - 1000, [staleKey]: now - 2000 },
+    [studyOldKey]: { text: STUDY_LESSON, savedAt: now - 1000, title: "Old", url: "https://example.com/old" },
+    llm_translator_study_cache_index: { [studyOldKey]: now - 1000 }
+  });
+
+  // 给 storage.local.get/set 注入异步延迟，放大并发读写交错窗口以验证串行队列无 Lost Update。
+  const rawLocal = context.chrome.storage.local;
+  const rawGet = rawLocal.get.bind(rawLocal);
+  const rawSet = rawLocal.set.bind(rawLocal);
+  let opTick = 0;
+  rawLocal.get = async (keys) => {
+    const delay = (opTick++ % 3) * 4;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    return rawGet(keys);
+  };
+  rawLocal.set = async (updates) => {
+    const delay = ((opTick++ + 1) % 3) * 4;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    return rawSet(updates);
+  };
+
+  const parallelTexts = ["Parallel A.", "Parallel B.", "Parallel C.", "Parallel D."];
+  const studyKey1 = context.LLMStudyMode.createStudyCacheKey(settings, "cet6", "Study concurrent 1.", "page");
+  const studyKey2 = context.LLMStudyMode.createStudyCacheKey(settings, "c1", "Study concurrent 2.", "page");
+
+  await Promise.all([
+    ...parallelTexts.map((text, idx) => context.saveResultsToCache(
+      settings,
+      [{ id: `p-${idx}`, text }],
+      [{ id: `p-${idx}`, text: `并发译文 ${idx}` }]
+    )),
+    context.removeKeysFromCacheIndex("llm_translator_cache_index", [staleKey]),
+    context.saveStudyCache(studyKey1, STUDY_LESSON, { title: "S1", url: "https://example.com/1" }, settings),
+    context.saveStudyCache(studyKey2, STUDY_LESSON, { title: "S2", url: "https://example.com/2" }, settings),
+    context.pruneTranslationCache(settings)
+  ]);
+
+  const all = await rawGet(null);
+  const translationIndex = all.llm_translator_cache_index;
+  const studyIndex = all.llm_translator_study_cache_index;
+  for (const text of parallelTexts) {
+    const key = context.LLMTranslatorShared.createTranslationCacheKey(settings, text);
+    assert.ok(all[key]?.text, `并发写入的键 ${key} 应存在`);
+    assert.ok(key in translationIndex, `并发写入的键 ${key} 不得在索引中丢失`);
+  }
+  assert.ok(keepKey in translationIndex, "原有未过期缓存键应保留在索引中");
+  assert.strictEqual(staleKey in translationIndex, false, "removeKeysFromCacheIndex 移除的键应从索引消失");
+  assert.ok(studyKey1 in studyIndex && studyKey2 in studyIndex && studyOldKey in studyIndex, "并发精读缓存写入不得丢失索引更新");
+
+  // 验证 clearTranslationCache 与后续 saveResultsToCache 并发排队时不互相踩踏。
+  const postClearText = "Saved right after clear.";
+  const postClearKey = context.LLMTranslatorShared.createTranslationCacheKey(settings, postClearText);
+  await Promise.all([
+    context.clearTranslationCache(),
+    context.saveResultsToCache(settings, [{ id: "after", text: postClearText }], [{ id: "after", text: "清空后写入" }])
+  ]);
+  const afterClear = await rawGet(null);
+  assert.ok(afterClear[postClearKey]?.text === "清空后写入", "clear 后排队的写入应保留不被误清");
+  assert.ok(postClearKey in (afterClear.llm_translator_cache_index || {}), "clear 后重新建索引应包含新写入键");
+}
+
+async function testCacheWritesRecoverFromQuotaExceededWithoutDeadlock() {
+  const MB = 1024 * 1024;
+  const QUOTA_LIMIT = 10 * MB;
+  const operations = [];
+  let bytesByKey = new Map();
+
+  const calcBytes = (all) => {
+    let total = 16 * 1024;
+    for (const key of Object.keys(all)) {
+      if (bytesByKey.has(key)) total += bytesByKey.get(key);
+    }
+    return total;
+  };
+
+  const context = createBackgroundContext({
+    storage: { apiKey: "keep-api-key", model: "keep-model", maxCacheEntries: 2000, cacheTtlDays: 30 }
+  });
+  const rawLocal = context.chrome.storage.local;
+  const rawGet = rawLocal.get.bind(rawLocal);
+  const rawSet = rawLocal.set.bind(rawLocal);
+  const rawRemove = rawLocal.remove.bind(rawLocal);
+  let quotaErrorCount = 0;
+
+  rawLocal.getBytesInUse = async () => calcBytes(await rawGet(null));
+  rawLocal.set = async (updates) => {
+    operations.push({ op: "set", keys: Object.keys(updates) });
+    const current = await rawGet(null);
+    const projected = { ...current, ...updates };
+    for (const key of Object.keys(updates)) {
+      if (key.startsWith("llm_translator_cache:") && !bytesByKey.has(key)) {
+        bytesByKey.set(key, MB);
+      }
+    }
+    if (calcBytes(projected) > QUOTA_LIMIT) {
+      quotaErrorCount += 1;
+      const err = new Error("QUOTA_BYTES quota exceeded");
+      err.name = "QuotaExceededError";
+      throw err;
+    }
+    return rawSet(updates);
+  };
+  rawLocal.remove = async (keys) => {
+    const list = Array.isArray(keys) ? keys : [keys];
+    operations.push({ op: "remove", keys: list });
+    for (const key of list) {
+      bytesByKey.delete(key);
+    }
+    return rawRemove(keys);
+  };
+
+  loadBackground(context);
+  const settings = await context.getSettings();
+  const now = Date.now();
+
+  // 1. 预置 6 个缓存键并通过一次正常写入触发初始裁剪（总计 7.016MB <= 8MB，不触发淘汰，但会开启 30s 节流窗口）。
+  const seed = {};
+  const seedIndex = {};
+  for (let i = 0; i < 6; i += 1) {
+    const key = context.LLMTranslatorShared.createTranslationCacheKey(settings, `Seed quota item ${i}`);
+    seed[key] = { text: `旧译文 ${i}`, savedAt: now - (50 - i) * 1000 };
+    seedIndex[key] = seed[key].savedAt;
+    bytesByKey.set(key, MB);
+  }
+  await rawSet({ ...seed, llm_translator_cache_index: seedIndex });
+  await context.saveResultsToCache(settings, [{ id: "warm", text: "Warm throttle item" }], [{ id: "warm", text: "触发节流" }]);
+
+  // 2. 在 30s 节流窗口内补满到 10MB，再写新翻译触发 QuotaExceededError。
+  const extraKeys = ["Extra fill 1", "Extra fill 2", "Extra fill 3"].map((text) => (
+    context.LLMTranslatorShared.createTranslationCacheKey(settings, text)
+  ));
+  const curIdx = (await rawGet("llm_translator_cache_index")).llm_translator_cache_index;
+  const fillUpdates = {};
+  const nextFillIdx = { ...curIdx };
+  extraKeys.forEach((key, idx) => {
+    bytesByKey.set(key, MB);
+    const ts = now - (500 - idx * 100);
+    fillUpdates[key] = { text: `填充${idx + 1}`, savedAt: ts };
+    nextFillIdx[key] = ts;
+  });
+  await rawSet({
+    ...fillUpdates,
+    llm_translator_cache_index: nextFillIdx
+  });
+
+  const quotaBreakText = "Must succeed after forced quota recovery.";
+  const quotaBreakKey = context.LLMTranslatorShared.createTranslationCacheKey(settings, quotaBreakText);
+  await context.saveResultsToCache(settings, [{ id: "qb", text: quotaBreakText }], [{ id: "qb", text: "配额恢复后写入成功" }]);
+
+  assert.strictEqual(quotaErrorCount, 1, "首次 10MB 触顶应捕获 QuotaExceededError 并通过强制淘汰+重试一次恢复");
+  const afterRecovery = await rawGet(null);
+  assert.strictEqual(afterRecovery[quotaBreakKey]?.text, "配额恢复后写入成功");
+  assert.ok(quotaBreakKey in afterRecovery.llm_translator_cache_index, "重试写入的键必须同步进入索引");
+  assert.ok(calcBytes(afterRecovery) <= 8 * MB, `配额恢复后总占用应回落到 8MB 以内，当前 ${(calcBytes(afterRecovery) / MB).toFixed(2)}MB`);
+  assert.strictEqual(afterRecovery.apiKey, "keep-api-key", "配额恢复绝不能误删用户配置");
+  assert.strictEqual(afterRecovery.model, "keep-model");
+
+  // 3. saveStudyCache：先删过期/超额精读键再写入；触顶 10MB 同样强制淘汰重试；写入后超 8MB 触发字节淘汰并保护新写键。
+  const studyIndex = {};
+  const expiredStudyKey = context.LLMStudyMode.createStudyCacheKey(settings, "cet6", "Expired study", "page");
+  const oldestStudyKey = context.LLMStudyMode.createStudyCacheKey(settings, "cet6", "Oldest active study", "page");
+  const studyEntries = {
+    [expiredStudyKey]: { text: STUDY_LESSON, savedAt: now - 40 * 24 * 60 * 60 * 1000, title: "Expired", url: "https://example.com/exp" },
+    [oldestStudyKey]: { text: STUDY_LESSON, savedAt: now - 20 * 1000, title: "Oldest", url: "https://example.com/0" }
+  };
+  studyIndex[expiredStudyKey] = studyEntries[expiredStudyKey].savedAt;
+  studyIndex[oldestStudyKey] = studyEntries[oldestStudyKey].savedAt;
+  bytesByKey.set(expiredStudyKey, 100 * 1024);
+  bytesByKey.set(oldestStudyKey, 100 * 1024);
+  for (let i = 1; i < 20; i += 1) {
+    const key = context.LLMStudyMode.createStudyCacheKey(settings, "cet6", `Study item ${i}`, "page");
+    const ts = now - (20 - i) * 1000;
+    studyEntries[key] = { text: STUDY_LESSON, savedAt: ts, title: `S${i}`, url: `https://example.com/${i}` };
+    studyIndex[key] = ts;
+    bytesByKey.set(key, 100 * 1024);
+  }
+  await rawSet({ ...studyEntries, llm_translator_study_cache_index: studyIndex });
+
+  operations.length = 0;
+  const freshStudyKey = context.LLMStudyMode.createStudyCacheKey(settings, "cet6", "Fresh study lesson", "page");
+  bytesByKey.set(freshStudyKey, 100 * 1024);
+  await context.saveStudyCache(freshStudyKey, STUDY_LESSON, { title: "Fresh", url: "https://example.com/fresh" }, settings);
+
+  const firstRemoveIdx = operations.findIndex((o) => o.op === "remove" && o.keys.includes(expiredStudyKey) && o.keys.includes(oldestStudyKey));
+  const firstSetIdx = operations.findIndex((o) => o.op === "set" && o.keys.includes(freshStudyKey));
+  assert.ok(firstRemoveIdx >= 0 && firstSetIdx > firstRemoveIdx, "saveStudyCache 必须先删除过期与超额精读键再执行 set");
+
+  // 场景 3b：saveStudyCache 写入后（未触发 10MB 异常，但总占用约 9.2MB > 8MB）应自动触发字节配额淘汰并保护新写精读键。
+  const postWriteCheckKey = context.LLMStudyMode.createStudyCacheKey(settings, "cet6", "Post-write bytes check study", "page");
+  const curBeforePostCheck = await rawGet(null);
+  const existingStudyForCheck = Object.keys(curBeforePostCheck).filter((k) => k.startsWith("llm_translator_cache:study:"));
+  const otherBytes = Object.keys(curBeforePostCheck)
+    .filter((k) => !k.startsWith("llm_translator_cache:study:") && bytesByKey.has(k))
+    .reduce((sum, k) => sum + bytesByKey.get(k), 0);
+  const perStudyFor92 = Math.ceil((9.2 * MB - otherBytes) / Math.max(1, existingStudyForCheck.length));
+  for (const key of existingStudyForCheck) {
+    bytesByKey.set(key, perStudyFor92);
+  }
+  bytesByKey.set(postWriteCheckKey, 300 * 1024);
+  const quotaBeforePostCheck = quotaErrorCount;
+  await context.saveStudyCache(postWriteCheckKey, STUDY_LESSON, { title: "Check", url: "https://example.com/check" }, settings);
+  assert.strictEqual(quotaErrorCount, quotaBeforePostCheck, "9.2MB 场景不应触发 10MB 配额异常");
+  const afterPostCheck = await rawGet(null);
+  assert.ok(afterPostCheck[postWriteCheckKey]?.text, "写入后字节淘汰必须保护刚写入的精读键");
+  assert.ok(calcBytes(afterPostCheck) <= 7 * MB, "saveStudyCache 写入后超过 8MB 应淘汰旧缓存回落到目标阈值以下");
+
+  // 场景 3c：将总占用推至 9.9MB 并写入一个 500KB 精读键（首次 set 超 10MB 抛配额异常），验证强制裁剪并重试一次。
+  const heavyStudyKey = context.LLMStudyMode.createStudyCacheKey(settings, "c1", "Heavy study after quota", "page");
+  const curAll = await rawGet(null);
+  const existingStudyKeys = Object.keys(curAll).filter((k) => k.startsWith("llm_translator_cache:study:"));
+  const perStudyFor99 = Math.ceil((9.9 * MB) / Math.max(1, existingStudyKeys.length));
+  for (const key of existingStudyKeys) {
+    bytesByKey.set(key, perStudyFor99);
+  }
+  bytesByKey.set(heavyStudyKey, 500 * 1024);
+  const quotaBeforeStudy = quotaErrorCount;
+  await context.saveStudyCache(heavyStudyKey, STUDY_LESSON, { title: "Heavy", url: "https://example.com/heavy" }, settings);
+
+  assert.strictEqual(quotaErrorCount, quotaBeforeStudy + 1, "saveStudyCache 触发 10MB 配额异常时应自动裁剪并重试一次");
+  const finalAll = await rawGet(null);
+  assert.ok(finalAll[heavyStudyKey]?.text, "新写入的精读缓存键应受到保护不被立即淘汰");
+  assert.ok(calcBytes(finalAll) <= 8 * MB, "saveStudyCache 写入后应将总字节控制在配额阈值内");
+  assert.strictEqual(finalAll.apiKey, "keep-api-key");
+}
+
+async function testEnforceStorageBytesLimitProtectsNewKeysAndCleansOrphansWithoutTouchingSettings() {
+  const MB = 1024 * 1024;
+  const bytesByKey = new Map();
+  const calcTrackedBytes = () => {
+    let total = 8 * 1024;
+    for (const size of bytesByKey.values()) {
+      total += size;
+    }
+    return total;
+  };
+  const context = createBackgroundContext({
+    storage: {
+      apiKey: "user-secret-key",
+      model: "gpt-4o-mini",
+      translationPrompt: "Keep user custom prompt."
+    },
+    getBytesInUse: async () => calcTrackedBytes()
+  });
+  const rawLocal = context.chrome.storage.local;
+  const rawGet = rawLocal.get.bind(rawLocal);
+  const rawSet = rawLocal.set.bind(rawLocal);
+  const rawRemove = rawLocal.remove.bind(rawLocal);
+  rawLocal.remove = async (keys) => {
+    for (const key of Array.isArray(keys) ? keys : [keys]) {
+      bytesByKey.delete(key);
+    }
+    return rawRemove(keys);
+  };
+  loadBackground(context);
+
+  const settings = await context.getSettings();
+  const now = Date.now();
+
+  // 场景 A：精读缓存占 9MB + 2 条旧段落缓存，刚写入的 freshKey 必须受 protectedKeys 保护，绝不被立即淘汰。
+  const oldTrans1 = context.LLMTranslatorShared.createTranslationCacheKey(settings, "Old trans 1");
+  const oldTrans2 = context.LLMTranslatorShared.createTranslationCacheKey(settings, "Old trans 2");
+  const study1 = context.LLMStudyMode.createStudyCacheKey(settings, "cet6", "Big study 1", "page");
+  const study2 = context.LLMStudyMode.createStudyCacheKey(settings, "cet6", "Big study 2", "page");
+  const study3 = context.LLMStudyMode.createStudyCacheKey(settings, "cet6", "Big study 3", "page");
+  bytesByKey.set(oldTrans1, 100 * 1024);
+  bytesByKey.set(oldTrans2, 100 * 1024);
+  bytesByKey.set(study1, 3 * MB);
+  bytesByKey.set(study2, 3 * MB);
+  bytesByKey.set(study3, 3 * MB);
+
+  await rawSet({
+    [oldTrans1]: { text: "旧1", savedAt: now - 2000 },
+    [oldTrans2]: { text: "旧2", savedAt: now - 1000 },
+    llm_translator_cache_index: { [oldTrans1]: now - 2000, [oldTrans2]: now - 1000 },
+    [study1]: { text: STUDY_LESSON, savedAt: now - 3000, title: "S1", url: "https://example.com/1" },
+    [study2]: { text: STUDY_LESSON, savedAt: now - 2000, title: "S2", url: "https://example.com/2" },
+    [study3]: { text: STUDY_LESSON, savedAt: now - 1000, title: "S3", url: "https://example.com/3" },
+    llm_translator_study_cache_index: { [study1]: now - 3000, [study2]: now - 2000, [study3]: now - 1000 }
+  });
+
+  const freshText = "Brand new protected translation.";
+  const freshKey = context.LLMTranslatorShared.createTranslationCacheKey(settings, freshText);
+  bytesByKey.set(freshKey, 50 * 1024);
+  await context.saveResultsToCache(settings, [{ id: "f1", text: freshText }], [{ id: "f1", text: "受保护的新译文" }]);
+
+  const afterSceneA = await rawGet(null);
+  assert.strictEqual(afterSceneA[freshKey]?.text, "受保护的新译文", "本轮刚写入的 protectedKeys 绝不能被立即淘汰");
+  assert.ok(freshKey in afterSceneA.llm_translator_cache_index, "受保护键应保留在索引中");
+  assert.strictEqual(afterSceneA[study1], undefined, "旧段落耗尽仍超限时应继续淘汰旧精读缓存");
+  assert.strictEqual(afterSceneA.apiKey, "user-secret-key");
+
+  // 场景 B：索引耗尽仍因孤儿键超限 -> 兜底触发一次 get(null) 重建清理孤儿缓存键，绝不触碰用户配置。
+  const orphanTrans1 = "llm_translator_cache:orphan_trans_1";
+  const orphanTrans2 = "llm_translator_cache:orphan_trans_2";
+  const orphanStudy1 = "llm_translator_cache:study:orphan_study_1";
+  bytesByKey.clear();
+  bytesByKey.set(freshKey, 50 * 1024);
+  bytesByKey.set(orphanTrans1, 4 * MB);
+  bytesByKey.set(orphanTrans2, 3 * MB);
+  bytesByKey.set(orphanStudy1, 3 * MB);
+  await rawSet({
+    [freshKey]: { text: "受保护的新译文", savedAt: now },
+    [orphanTrans1]: { text: "孤儿译文1", savedAt: now - 5000 },
+    [orphanTrans2]: { text: "孤儿译文2", savedAt: now - 4000 },
+    [orphanStudy1]: { text: STUDY_LESSON, savedAt: now - 3000, title: "Orphan", url: "https://example.com/o" },
+    llm_translator_cache_index: { [freshKey]: now },
+    llm_translator_study_cache_index: {}
+  });
+
+  const getAllBefore = context.storageGetAllCount;
+  await context.pruneTranslationCache(settings, { protectedKeys: [freshKey] });
+  // rawGet(null) 本身不会通过 context.chrome.storage.local.get 增加计数（因为上面已绑定）；用 rawGet 断言结果。
+  assert.strictEqual(context.storageGetAllCount, getAllBefore + 1, "已知索引耗尽仍超限时应恰好触发一次 get(null) 兜底重建");
+
+  const afterSceneB = await rawGet(null);
+  assert.strictEqual(afterSceneB[freshKey]?.text, "受保护的新译文", "孤儿键清理阶段同样必须保护 protectedKeys");
+  assert.strictEqual(afterSceneB[orphanTrans1], undefined, "最旧的孤儿段落缓存应被清理");
+  assert.ok(
+    !(orphanTrans2 in afterSceneB) || (orphanTrans2 in afterSceneB.llm_translator_cache_index),
+    "未被淘汰的残余孤儿键应被纳入重建后的索引"
+  );
+  assert.strictEqual(afterSceneB.apiKey, "user-secret-key", "孤儿清理绝不能删除用户配置");
+  assert.strictEqual(afterSceneB.model, "gpt-4o-mini");
+  assert.strictEqual(afterSceneB.translationPrompt, "Keep user custom prompt.");
+}
+
+async function testApiAutoDetectionContinuesWhenFirstCandidateIsThinkingOnly() {
+  // 1. 首个候选 thinking_disabled 仅输出思考内容（thinkingOnly），应继续探测到生效的 enable_thinking: false。
+  const bodies = [];
+  const context = createBackgroundContext({
+    fetch: async (url, options) => {
+      const body = JSON.parse(options.body);
+      bodies.push(body);
+      if (body.thinking) {
+        return createSseChunksResponse([
+          { choices: [{ delta: { content: "<think>only internal reasoning without output</think>" } }] },
+          { choices: [{ delta: {}, finish_reason: "stop" }] }
+        ]);
+      }
+      if (body.enable_thinking === false) {
+        return createSseResponse("你好");
+      }
+      return createSseResponse("你好");
+    }
+  });
+  loadBackground(context);
+
+  const response = await sendRuntimeMessage(context, {
+    action: "test_api",
+    settings: {
+      apiUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      apiKey: "test-key",
+      model: "qwen3-plus",
+      disableThinking: true,
+      thinkingStrategy: "auto"
+    }
+  });
+
+  assert.strictEqual(response.ok, true);
+  assert.strictEqual(response.text, "你好");
+  assert.strictEqual(response.detectedThinkingStrategy, "dashscope_enable_thinking", "首个候选 thinkingOnly 不应提前中止探测");
+  assert.strictEqual(bodies.length, 2);
+
+  // 2. 所有候选均返回 thinkingOnly 且无任何成功策略时，遍历全部候选后抛出 thinkingOnly 错误。
+  const allFailBodies = [];
+  const allThinkingOnlyContext = createBackgroundContext({
+    fetch: async (url, options) => {
+      allFailBodies.push(JSON.parse(options.body));
+      return createSseChunksResponse([
+        { choices: [{ delta: { reasoning_content: "thinking forever..." } }] },
+        { choices: [{ delta: {}, finish_reason: "stop" }] }
+      ]);
+    }
+  });
+  loadBackground(allThinkingOnlyContext);
+
+  const failedResponse = await sendRuntimeMessage(allThinkingOnlyContext, {
+    action: "test_api",
+    settings: {
+      apiUrl: "https://api.example.com/v1",
+      apiKey: "test-key",
+      model: "reasoning-only-model",
+      disableThinking: true,
+      thinkingStrategy: "auto"
+    }
+  });
+
+  assert.strictEqual(failedResponse.ok, false);
+  assert.strictEqual(allFailBodies.length, 6, "所有候选都 thinkingOnly 时应完整尝试全部 6 个候选策略");
+  assert.match(failedResponse.error, /思考|Thinking|思考モード/, "全部失败时应抛出最后的 thinkingOnly 错误提示");
+}
+
+async function testGetSettingsDoesNotWriteStaleSnapshotAfterConcurrentInvalidation() {
+  let pauseEnFetch = true;
+  let resolveSlowLocaleFetch = null;
+  let localeFetchStarted = false;
+  const defaultLocaleFetch = createLocaleFetch();
+
+  const context = createBackgroundContext({
+    storage: { model: "model-v1", uiLanguage: "en", cacheTtlDays: 30 },
+    fetch: async (url) => {
+      if (pauseEnFetch && String(url).includes("/en/messages.json")) {
+        localeFetchStarted = true;
+        await new Promise((resolve) => { resolveSlowLocaleFetch = resolve; });
+      }
+      return defaultLocaleFetch(url);
+    }
+  });
+  loadBackground(context);
+
+  // 1. 无并发二次加载场景：#1 挂起在 setUiLanguage("en") 期间触发失效，#1 完成后绝不能回写旧快照到 cachedSettings。
+  const stalePromise = context.getSettings();
+  await waitFor(() => localeFetchStarted && resolveSlowLocaleFetch);
+
+  pauseEnFetch = false;
+  await context.chrome.storage.local.set({ model: "model-v2", cacheTtlDays: 15 });
+  await context.storageOnChangedListener({
+    cacheTtlDays: { oldValue: 30, newValue: 15 }
+  }, "local");
+
+  resolveSlowLocaleFetch();
+  const staleResult = await stalePromise;
+  assert.strictEqual(staleResult.model, "model-v1");
+
+  const freshAfterStale = await context.getSettings();
+  assert.strictEqual(freshAfterStale.model, "model-v2", "失效后的旧快照未回写缓存，下一次读取必须拿到最新 model-v2");
+  assert.strictEqual(freshAfterStale.cacheTtlDays, 15);
+  assert.strictEqual(context.storageSettingsGetCount, 2);
+
+  // 2. 并发重叠加载场景：#1 挂起期间触发失效并由 #2 加载缓存新配置 model-v3，#1 晚于 #2 结束时不得覆盖新缓存。
+  await context.chrome.storage.local.set({ model: "model-v2", uiLanguage: "ja" });
+  await context.storageOnChangedListener({
+    cacheTtlDays: { oldValue: 15, newValue: 15 }
+  }, "local");
+  await context.getSettings(); // 切换内存 i18nLocale 为 ja，确保下次切回 en 会走 fetch。
+
+  pauseEnFetch = true;
+  localeFetchStarted = false;
+  resolveSlowLocaleFetch = null;
+  await context.chrome.storage.local.set({ model: "model-v2-old", uiLanguage: "en" });
+  await context.storageOnChangedListener({
+    cacheTtlDays: { oldValue: 15, newValue: 20 }
+  }, "local");
+
+  const overlappingOldPromise = context.getSettings();
+  await waitFor(() => localeFetchStarted && resolveSlowLocaleFetch);
+
+  pauseEnFetch = false;
+  await context.chrome.storage.local.set({ model: "model-v3", uiLanguage: "ja" });
+  await context.storageOnChangedListener({
+    model: { oldValue: "model-v2-old", newValue: "model-v3" }
+  }, "local");
+
+  const readsBeforeOldFinishes = context.storageSettingsGetCount;
+  resolveSlowLocaleFetch();
+  const oldResult = await overlappingOldPromise;
+  assert.strictEqual(oldResult.model, "model-v2-old");
+
+  const cachedLatest = await context.getSettings();
+  assert.strictEqual(cachedLatest.model, "model-v3", "晚结束的旧异步加载不得覆盖并发写入的新缓存");
+  assert.strictEqual(cachedLatest.uiLanguage, "ja");
+  assert.strictEqual(context.storageSettingsGetCount, readsBeforeOldFinishes, "新缓存应保持有效命中");
 }
 
 function createJsonResponse(results) {
