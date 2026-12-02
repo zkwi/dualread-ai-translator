@@ -43,16 +43,16 @@ body {
 
 main {
   position: relative;
-  padding: 14px 16px 12px;
+  padding: 11px 14px 10px;
   overflow-x: hidden;
 }
 
 .brand-bar {
   display: grid;
-  grid-template-columns: 38px minmax(0, 1fr) auto;
-  gap: 11px;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  gap: 10px;
   align-items: center;
-  margin-bottom: 12px;
+  margin-bottom: 8px;
 }
 
 .brand-bar > div {
@@ -60,11 +60,11 @@ main {
 }
 
 .brand-bar img {
-  width: 38px;
-  height: 38px;
+  width: 36px;
+  height: 36px;
   padding: 2px;
   border: 1px solid rgba(23, 105, 224, 0.14);
-  border-radius: 12px;
+  border-radius: 11px;
   background: rgba(255, 255, 255, 0.82);
   box-shadow: 0 8px 20px rgba(23, 105, 224, 0.18);
 }
@@ -74,7 +74,7 @@ h1 {
   margin: 0;
   color: var(--ink);
   font-family: "Aptos Display", "Segoe UI Variable Display", "Segoe UI", sans-serif;
-  font-size: 18px;
+  font-size: 17.5px;
   font-weight: 760;
   line-height: 1.1;
   letter-spacing: -0.02em;
@@ -83,11 +83,21 @@ h1 {
 }
 
 p {
-  min-height: 18px;
-  margin: 3px 0 0;
+  min-height: 16px;
+  margin: 2px 0 0;
   color: var(--muted);
   font-size: 11.5px;
-  line-height: 1.45;
+  line-height: 1.38;
+}
+
+p.is-error {
+  margin-top: 4px;
+  padding: 4px 8px;
+  border: 1px solid rgba(180, 35, 24, 0.22);
+  border-radius: 7px;
+  background: #fff2f0;
+  color: var(--danger);
+  font-weight: 620;
 }
 
 .badge {
@@ -123,13 +133,13 @@ p {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 10px;
-  padding: 11px 12px;
+  margin-bottom: 7px;
+  padding: 8px 11px;
   border: 1px solid #fed7aa;
-  border-radius: 12px;
+  border-radius: 11px;
   background: linear-gradient(135deg, #fffaf3, #fff4e6);
   color: #9a3412;
-  font-size: 13px;
+  font-size: 12.5px;
   box-shadow: 0 8px 20px rgba(180, 83, 9, 0.08);
 }
 
@@ -153,18 +163,18 @@ p {
 .summary-panel {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  margin-bottom: 8px;
+  gap: 6px;
+  margin-bottom: 6px;
 }
 
 .summary-panel div {
   position: relative;
   min-width: 0;
-  min-height: 50px;
-  padding: 8px 11px;
+  min-height: 44px;
+  padding: 6px 10px;
   overflow: hidden;
   border: 1px solid rgba(201, 214, 230, 0.86);
-  border-radius: 12px;
+  border-radius: 11px;
   background: rgba(255, 255, 255, 0.84);
   box-shadow: 0 5px 16px rgba(28, 49, 77, 0.05);
 }
@@ -182,7 +192,7 @@ p {
 
 .summary-panel .summary-wide {
   grid-column: 1 / -1;
-  min-height: 44px;
+  min-height: 38px;
 }
 
 .summary-panel span,
@@ -199,19 +209,19 @@ p {
 }
 
 .summary-panel strong {
-  margin-top: 5px;
+  margin-top: 3px;
   overflow: hidden;
   color: var(--ink);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 720;
-  line-height: 1.25;
+  line-height: 1.22;
   overflow-wrap: anywhere;
 }
 
 .switch-row,
 .mode-panel {
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 11px;
   background: rgba(255, 255, 255, 0.84);
   box-shadow: 0 5px 16px rgba(28, 49, 77, 0.045);
 }
@@ -220,10 +230,10 @@ p {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  min-height: 46px;
-  margin-bottom: 8px;
-  padding: 8px 11px;
+  gap: 10px;
+  min-height: 42px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
 }
 
 .switch-row > span {
@@ -291,11 +301,11 @@ p {
 
 .mode-panel {
   display: grid;
-  grid-template-columns: minmax(70px, auto) minmax(0, 1fr);
-  gap: 10px;
+  grid-template-columns: minmax(68px, auto) minmax(0, 1fr);
+  gap: 8px;
   align-items: center;
-  margin-bottom: 8px;
-  padding: 6px 9px 6px 11px;
+  margin-bottom: 6px;
+  padding: 5px 8px 5px 10px;
 }
 
 .mode-panel > span {
@@ -319,8 +329,8 @@ p {
 
 .segmented-control button {
   min-width: 0;
-  min-height: 30px;
-  padding: 5px 7px;
+  min-height: 28px;
+  padding: 4px 6px;
   border-radius: 7px;
   background: transparent;
   color: #586982;
@@ -329,6 +339,12 @@ p {
   line-height: 1.15;
   overflow-wrap: anywhere;
   white-space: normal;
+  box-shadow: none;
+}
+
+.segmented-control button:hover:not(:disabled) {
+  transform: none;
+  box-shadow: none;
 }
 
 .segmented-control button.is-selected {
@@ -340,19 +356,19 @@ p {
 .stats {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 5px;
-  margin-bottom: 8px;
-  padding: 6px;
+  gap: 3px;
+  margin-bottom: 6px;
+  padding: 5px 4px;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 11px;
   background: rgba(255, 255, 255, 0.66);
 }
 
 .stat {
   min-width: 0;
-  min-height: 42px;
-  padding: 5px 2px;
-  border-radius: 8px;
+  min-height: 38px;
+  padding: 4px 1px;
+  border-radius: 7px;
   text-align: center;
 }
 
@@ -370,44 +386,51 @@ p {
 
 .stat span {
   display: block;
-  margin-top: 5px;
+  margin-top: 4px;
+  overflow: hidden;
   color: var(--muted);
-  font-size: 10px;
-  line-height: 1.1;
-  overflow-wrap: anywhere;
+  font-size: 9.5px;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .action-hint {
   min-height: 0;
-  margin: 0 0 8px;
-  padding: 8px 11px;
+  margin: 0 0 6px;
+  padding: 6px 10px;
   border: 1px solid rgba(23, 105, 224, 0.12);
-  border-radius: 10px;
+  border-radius: 9px;
   background: rgba(237, 245, 255, 0.86);
   color: #365f90;
   font-size: 11.5px;
-  line-height: 1.45;
+  line-height: 1.38;
+}
+
+.action-hint[hidden] {
+  display: none;
 }
 
 .button-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  margin-bottom: 7px;
+  gap: 7px;
+  margin-bottom: 6px;
 }
 
 button {
   width: 100%;
   min-width: 0;
-  min-height: 38px;
+  min-height: 35px;
   margin: 0;
-  padding: 8px 10px;
+  padding: 6px 9px;
   border: 0;
-  border-radius: 10px;
+  border-radius: 9px;
   background: linear-gradient(180deg, #2076ed, var(--accent));
   color: white;
   font: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 700;
   line-height: 1.15;
   overflow-wrap: anywhere;
@@ -443,9 +466,15 @@ button.secondary {
 }
 
 button.danger {
-  border-color: rgba(180, 35, 24, 0.14);
+  border: 1px solid rgba(180, 35, 24, 0.22);
   background: #fff2f0;
   color: var(--danger);
+  box-shadow: none;
+}
+
+button.danger:hover:not(:disabled) {
+  background: #ffe6e2;
+  box-shadow: 0 4px 12px rgba(180, 35, 24, 0.12);
 }
 
 /* 弹窗高度已接近 Chrome 的 600px 上限，学习模式入口和设置链接并排放，不再单独占一行。 */
@@ -484,10 +513,10 @@ button.link:hover:not(:disabled) {
 
 .config-notice button {
   width: auto;
-  min-height: 32px;
+  min-height: 30px;
   flex: 0 0 auto;
-  padding: 0 12px;
-  background: #d95f09;
+  padding: 0 11px;
+  background: #c25107;
   font-size: 12px;
   box-shadow: 0 6px 14px rgba(180, 83, 9, 0.2);
 }
@@ -521,6 +550,16 @@ button.link:hover:not(:disabled) {
     border-color: rgba(93, 163, 255, 0.2);
     background: rgba(17, 27, 42, 0.82);
     box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+  }
+
+  .badge {
+    color: var(--muted);
+  }
+
+  p.is-error {
+    border-color: rgba(255, 170, 163, 0.26);
+    background: rgba(127, 29, 29, 0.34);
+    color: #ffc4bf;
   }
 
   .badge,
@@ -570,8 +609,30 @@ button.link:hover:not(:disabled) {
     background: #0d1725;
   }
 
+  .action-hint {
+    border-color: rgba(93, 163, 255, 0.18);
+    background: rgba(21, 43, 69, 0.82);
+    color: #bed9fb;
+  }
+
+  button {
+    background: linear-gradient(180deg, #2563eb, #1d4ed8);
+    color: #ffffff;
+    box-shadow: 0 7px 16px rgba(0, 0, 0, 0.34);
+  }
+
+  button:hover:not(:disabled) {
+    box-shadow: 0 9px 20px rgba(0, 0, 0, 0.42);
+  }
+
   .segmented-control button {
+    background: transparent;
     color: #a7b5c8;
+    box-shadow: none;
+  }
+
+  .segmented-control button:hover:not(:disabled) {
+    box-shadow: none;
   }
 
   .segmented-control button.is-selected {
@@ -580,10 +641,10 @@ button.link:hover:not(:disabled) {
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
   }
 
-  .action-hint {
-    border-color: rgba(93, 163, 255, 0.18);
-    background: rgba(21, 43, 69, 0.82);
-    color: #bed9fb;
+  .config-notice button {
+    background: #c25107;
+    color: #ffffff;
+    box-shadow: 0 6px 14px rgba(0, 0, 0, 0.28);
   }
 
   button.secondary {
@@ -594,15 +655,33 @@ button.link:hover:not(:disabled) {
   }
 
   button.danger {
-    border-color: rgba(255, 170, 163, 0.16);
-    background: rgba(127, 29, 29, 0.3);
+    border-color: rgba(255, 170, 163, 0.24);
+    background: rgba(127, 29, 29, 0.34);
     color: #ffc4bf;
+    box-shadow: none;
+  }
+
+  button.danger:hover:not(:disabled) {
+    background: rgba(153, 27, 27, 0.44);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
   }
 
   button.study {
     border-color: rgba(88, 210, 197, 0.26);
     background: rgba(15, 143, 131, 0.16);
     color: #8be3d8;
+    box-shadow: none;
+  }
+
+  button.link {
+    background: transparent;
+    color: var(--accent);
+    box-shadow: none;
+  }
+
+  button.link:hover:not(:disabled) {
+    background: rgba(93, 163, 255, 0.12);
+    box-shadow: none;
   }
 }
 

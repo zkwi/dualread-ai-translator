@@ -87,7 +87,7 @@
     "message": "沒有可翻譯的選取文字。"
   },
   "errorNoTranslationResult": {
-    "message": "沒有取得到譯文。"
+    "message": "沒有取得譯文。"
   },
   "errorParseJson": {
     "message": "無法解析模型傳回的 JSON：$1"
@@ -203,6 +203,9 @@
   "messageApiTestSuccess": {
     "message": "API 可用，測試譯文：$1"
   },
+  "messageApiUrlInvalid": {
+    "message": "API 位址必須以 http:// 或 https:// 開頭。"
+  },
   "messageAutoSaveFailed": {
     "message": "自動儲存失敗：$1"
   },
@@ -255,7 +258,7 @@
     "message": "Chat Completions API 位址"
   },
   "optionsApiUrlHelp": {
-    "message": "選擇自訂服務商時需要填寫；內建服務商會自動配置。"
+    "message": "選擇本機相容服務或自訂服務商時需要填寫；其他內建服務商會自動配置。"
   },
   "optionsAutoSave": {
     "message": "自動儲存"
@@ -267,7 +270,7 @@
     "message": "會先檢查頁面語言，目標語言頁面不會重複翻譯。"
   },
   "optionsAutoTranslateLabel": {
-    "message": "存取外文網頁時自動開始翻譯"
+    "message": "瀏覽外文網頁時自動開始翻譯"
   },
   "optionsClearCache": {
     "message": "清除快取"
@@ -294,7 +297,7 @@
     "message": "同時翻譯段落數"
   },
   "optionsMaxConcurrentHelp": {
-    "message": "建議 2；介面穩定時可設為 3。"
+    "message": "建議 2；API 穩定時可設為 3。"
   },
   "optionsModelHelp": {
     "message": "選擇服務商後會自動填入推薦模型，也可以手動修改。"
@@ -303,7 +306,7 @@
     "message": "模型名稱"
   },
   "optionsPrivacyNote": {
-    "message": "API Key 儲存在本機擴充功能儲存中；網頁文字只會發送到你配置的介面。"
+    "message": "API Key 儲存在本機擴充功能儲存空間中；網頁文字只會傳送到你設定的 API 端點。"
   },
   "optionsPrompt": {
     "message": "提示詞"
@@ -399,7 +402,7 @@
     "message": "打開外文網頁時自動翻譯"
   },
   "popupAutoUnconfiguredHint": {
-    "message": "點擊上方“設定”完成 API 配置後再翻譯。"
+    "message": "點擊上方「去設定」完成 API 配置後再翻譯。"
   },
   "popupAutoUnconfiguredStatus": {
     "message": "自動翻譯未啟動：請先在設定頁填寫 API Key 和模型名稱。"
@@ -633,7 +636,7 @@
     "message": "目前螢幕附近"
   },
   "scopeWholePageBudget": {
-    "message": "scopeWholePageBudget"
+    "message": "整頁預算內"
   },
   "selectionCardAria": {
     "message": "選取文字翻譯"
@@ -969,7 +972,7 @@
     "message": "$1 · $2"
   },
   "testButtonMissingTitle": {
-    "message": "必要配置"
+    "message": "請先填寫 $1。"
   },
   "thinkingHintAuto": {
     "message": "強烈建議保持開啟；測試 API 時會自動探測可用的關閉思考參數。"
