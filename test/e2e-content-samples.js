@@ -172,6 +172,8 @@ async function runSample(browser, sample, viewport) {
     overlapCount: 0,
     overlapDetails: [],
     horizontalShiftCount: 0,
+    translationUnitHorizontalShiftCount: 0,
+    horizontalShiftDetails: [],
     horizontalOverflowPx: 0,
     stats: null,
     translationSamples: [],
@@ -195,6 +197,11 @@ async function runSample(browser, sample, viewport) {
     await page.goto(sample.url, { waitUntil: "domcontentloaded", timeout: 30000 });
     result.loaded = true;
     await page.waitForTimeout(1200);
+    // 重型 SPA（如 YouTube 窄屏）在 domcontentloaded 后可能仍处于骨架屏水合阶段，先短暂等待正文渲染再采样基线控件坐标。
+    const hydrated = await page.waitForFunction(() => (
+      (document.body?.innerText || "").trim().length >= 80
+    ), null, { timeout: 1800 }).then(() => true).catch(() => false);
+    if (hydrated) await page.waitForTimeout(200);
     await collectPageIdentity(page, result);
     await page.screenshot({ path: path.join(screenshotDir, result.screenshots.before) });
 
@@ -520,13 +527,37 @@ async function collectPageMetrics(page, result, beforeLayout) {
     let overlapCount = 0;
     const overlapDetails = [];
     let horizontalShiftCount = 0;
+    let translationUnitHorizontalShiftCount = 0;
+    const horizontalShiftDetails = [];
+    const translatedUnits = new Set(translationRects.map((item) => item.unit));
     document.querySelectorAll("[data-llm-sample-probe]").forEach((element) => {
-      const previous = before.controls[element.getAttribute("data-llm-sample-probe")];
+      const probeKey = element.getAttribute("data-llm-sample-probe");
+      const previous = before.controls[probeKey];
       if (!previous) return;
       const rect = element.getBoundingClientRect();
-      if (Math.abs(rect.x - previous.x) > 8) horizontalShiftCount += 1;
-      if (rect.bottom <= 0 || rect.top >= window.innerHeight || rect.right <= 0 || rect.left >= window.innerWidth) return;
+      // 水合或滚动后隐藏/折叠的控件会归零为 0x0，不应误计为横向位移或重叠。
+      if (rect.width <= 0 || rect.height <= 0) return;
       const controlUnit = element.closest(unitSelector) || element.parentElement;
+      const deltaX = rect.x - previous.x;
+      if (Math.abs(deltaX) > 8) {
+        horizontalShiftCount += 1;
+        const inTranslatedUnit = translatedUnits.has(controlUnit)
+          || Boolean(controlUnit?.querySelector?.(".llm-bilingual-translation"));
+        if (inTranslatedUnit) translationUnitHorizontalShiftCount += 1;
+        if (horizontalShiftDetails.length < 12) {
+          horizontalShiftDetails.push({
+            control: probeKey,
+            tag: element.tagName,
+            role: element.getAttribute("role") || "",
+            classHash: window.LLMTranslatorShared.simpleHash(String(element.className || "")),
+            prevX: Math.round(previous.x),
+            curX: Math.round(rect.x),
+            deltaX: Math.round(deltaX),
+            inTranslatedUnit
+          });
+        }
+      }
+      if (rect.bottom <= 0 || rect.top >= window.innerHeight || rect.right <= 0 || rect.left >= window.innerWidth) return;
       translationRects.forEach(({ node: translationNode, rect: translation, unit: translationUnit }, translationIndex) => {
         if (controlUnit !== translationUnit) return;
         if (translation.bottom <= 0 || translation.top >= window.innerHeight
@@ -569,6 +600,8 @@ async function collectPageMetrics(page, result, beforeLayout) {
       overlapCount,
       overlapDetails,
       horizontalShiftCount,
+      translationUnitHorizontalShiftCount,
+      horizontalShiftDetails,
       horizontalOverflowPx: Math.max(
         0,
         document.documentElement.scrollWidth - Math.max(before.scrollWidth, document.documentElement.clientWidth)
@@ -646,6 +679,9 @@ function classifySampleResult(result) {
   if (result.duplicateCount > 0) issues.push(`重复译文：${result.duplicateCount}`);
   if (result.invalidTableParentCount > 0) issues.push(`非法表格父节点：${result.invalidTableParentCount}`);
   if (result.overlapCount > 0) issues.push(`控件重叠：${result.overlapCount}`);
+  if (result.translationUnitHorizontalShiftCount > 0) {
+    issues.push(`译文单元控件横向位移：${result.translationUnitHorizontalShiftCount}`);
+  }
   if (result.horizontalOverflowPx > 0) issues.push(`新增横向溢出：${result.horizontalOverflowPx}px`);
   if (result.siteKey === "x" && result.interactions.rerenderDuplicateRequestCount > 0) {
     issues.push(`X 重渲染重复请求：${result.interactions.rerenderDuplicateRequestCount}`);
@@ -720,6 +756,7 @@ function formatResult(result) {
     `invalidTable=${result.invalidTableParentCount}`,
     `overlaps=${result.overlapCount}`,
     `horizontalShift=${result.horizontalShiftCount}`,
+    `unitShift=${result.translationUnitHorizontalShiftCount || 0}`,
     `overflow=${result.horizontalOverflowPx}`,
     `afterScroll=${result.afterScrollDoneCount}`,
     `requests=${result.mockRequests}`,

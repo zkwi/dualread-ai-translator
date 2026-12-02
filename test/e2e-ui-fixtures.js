@@ -50,6 +50,9 @@ async function main() {
     await testPopupUnknownInitFailureShowsReadableMessage(browser);
     await testPopupEnglishLayoutDoesNotOverflow(browser);
     await testPopupLocalizedLayoutsDoNotOverflow(browser);
+    await testPopupFourLocalesHeightAndStatsFit(browser);
+    await testPopupDangerButtonStyleAndDarkContrast(browser);
+    await testPopupActivePollingAndErrorStatus(browser);
     await testPopupKeepsStableChromePopupWidth(browser);
     await testPopupPrimaryButtonsShowPendingText(browser);
     await testPopupScanSkipKeepsIdleState(browser);
@@ -86,6 +89,11 @@ async function main() {
     await testOptionsDisplayModeAutoSaves(browser);
     await testOptionsAdvancedSettingsCanExpand(browser);
     await testOptionsPagehideFlushesPendingApiKey(browser);
+    await testOptionsCleanPagehideDoesNotOverwriteStorage(browser);
+    await testOptionsStorageOnChangedSyncsWithoutClobberingDirty(browser);
+    await testOptionsLocalProviderAndUiLanguageStatusSync(browser);
+    await testOptionsConcurrencyClampAndInvalidApiUrlGuard(browser);
+    await testOptionsDarkModePrimaryButtonContrast(browser);
     await testOptionsSavesCustomTranslationPrompt(browser);
     await testOptionsResetPromptRequiresConfirm(browser);
     await testOptionsAutoSavesChangedSettings(browser);
@@ -101,6 +109,9 @@ async function runStudyReaderTests(browser) {
   await testPopupStudyButtonOpensReader(browser);
   await testReaderStreamsLessonWithHighlights(browser);
   await testReaderKeepsSelectionWhileNotesStream(browser);
+  await testReaderKeepsArticleDomDuringTranslationStream(browser);
+  await testReaderDuplicateParagraphNumbersToggleIndependently(browser);
+  await testReaderHotSyncsSettingsViaStorageOnChanged(browser);
   await testReaderParagraphTranslationAndVocabularyPopover(browser);
   await testReaderParagraphTranslationAndVocabularyPopover(browser, { width: 390, height: 844 });
   await testReaderPopoverFitsViewport(browser);
@@ -111,6 +122,7 @@ async function runStudyReaderTests(browser) {
   await testReaderWarnsOnIncompleteLessons(browser);
   await testReaderLayoutDoesNotOverflow(browser);
   await testReaderPrintsLesson(browser);
+  await testReaderDarkModeContrast(browser);
 }
 
 async function testPopupStudyButtonOpensReader(browser) {
@@ -243,6 +255,178 @@ async function testReaderKeepsSelectionWhileNotesStream(browser) {
   await page.close();
 }
 
+async function testReaderKeepsArticleDomDuringTranslationStream(browser) {
+  const page = await createReaderPage(browser);
+  await waitForReaderStart(page);
+  const translationStart = STUDY_LESSON.indexOf("@@TRANSLATION\n");
+  const translationBodyStart = translationStart + "@@TRANSLATION\n".length;
+  const secondTranslationParagraph = STUDY_LESSON.indexOf("\n¶2 ", translationBodyStart);
+  const grammarStart = STUDY_LESSON.indexOf("\n@@GRAMMAR\n");
+
+  await page.evaluate((partial) => {
+    window.__emitForLastStart({ type: "source", title: "City opens new library", url: "https://example.com/news", source: "page", chars: 900, cut: false });
+    window.__emitForLastStart({ type: "started" });
+    window.__emitForLastStart({ type: "delta", delta: partial });
+  }, STUDY_LESSON.slice(0, translationStart));
+  await page.waitForFunction(() => document.querySelectorAll("#article mark.term").length === 4);
+  assert.strictEqual(await page.locator("#article [data-tr]").count(), 0);
+
+  await page.click("#article mark.term[data-vocab='1']");
+  await page.waitForFunction(() => document.getElementById("popover").hidden === false);
+  await page.evaluate(() => {
+    for (const id of ["p-1", "p-2", "p-3"]) {
+      document.getElementById(id).__keepRef = id;
+    }
+    const activeMark = document.querySelector("#article mark.term[data-vocab='1']");
+    activeMark.__keepMarkRef = true;
+    const p1 = document.getElementById("p-1");
+    const range = document.createRange();
+    range.selectNodeContents(p1);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  });
+
+  await page.evaluate((chunk) => window.__emitForLastStart({ type: "delta", delta: chunk }),
+    STUDY_LESSON.slice(translationStart, secondTranslationParagraph));
+  await page.waitForFunction(() => Boolean(document.querySelector("#article [data-tr='1']")));
+
+  await page.evaluate((chunk) => window.__emitForLastStart({ type: "delta", delta: chunk }),
+    STUDY_LESSON.slice(secondTranslationParagraph, grammarStart));
+  await page.waitForFunction(() => Boolean(document.querySelector("#article [data-tr='3']")));
+
+  const preserved = await page.evaluate(() => {
+    const activeMark = document.querySelector("#article mark.term[data-vocab='1']");
+    return {
+      p1: document.getElementById("p-1")?.__keepRef === "p-1",
+      p2: document.getElementById("p-2")?.__keepRef === "p-2",
+      p3: document.getElementById("p-3")?.__keepRef === "p-3",
+      markSame: activeMark?.__keepMarkRef === true,
+      markActive: activeMark?.classList.contains("active") === true,
+      markExpanded: activeMark?.getAttribute("aria-expanded"),
+      popoverHidden: document.getElementById("popover").hidden,
+      selectionText: getSelection().toString()
+    };
+  });
+  assert.strictEqual(preserved.p1 && preserved.p2 && preserved.p3, true, `@@TRANSLATION 流式追加期间正文段落 DOM 引用不能重建：${JSON.stringify(preserved)}`);
+  assert.strictEqual(preserved.markSame, true, "流式译文阶段原有重点词节点不能被替换");
+  assert.strictEqual(preserved.markActive, true, "流式译文阶段活跃词高亮态应保持");
+  assert.strictEqual(preserved.markExpanded, "true");
+  assert.strictEqual(preserved.popoverHidden, false, "流式译文阶段已打开的词汇弹层不能关闭");
+  assert.match(preserved.selectionText, /city council/, "流式译文阶段正文选区不能丢失");
+
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.getElementById("popover").hidden === true);
+  assert.strictEqual(await page.locator("#article mark.term[data-vocab='1']").evaluate((mark) => mark === document.activeElement), true, "关闭弹层后焦点应回到未重建的原活跃词节点");
+
+  await page.click("#article [data-tr='2']");
+  assert.strictEqual(await page.locator("#zh-2").isVisible(), true);
+  assert.match(await page.locator("#zh-2").textContent(), /居民们自 2019 年起/);
+  await page.close();
+}
+
+async function testReaderDuplicateParagraphNumbersToggleIndependently(browser) {
+  const duplicateLesson = [
+    "@@TITLE",
+    "Duplicate markers lesson",
+    "@@ARTICLE",
+    "¶1 First opening paragraph about local transit improvements.",
+    "",
+    "¶3 First third-numbered paragraph describing bus schedules.",
+    "",
+    "¶3 Second third-numbered paragraph describing evening trains.",
+    "@@KEY",
+    "- First opening paragraph about local transit improvements.",
+    "@@VOCAB",
+    "- ==transit== [公交] /ˈtrænzɪt/ n. 公共交通",
+    "@@TRANSLATION",
+    "¶1 关于本地公交改善的第一段。",
+    "",
+    "¶3 第一个标号为 3 的段落译文（公交时刻）。",
+    "",
+    "¶3 第二个标号为 3 的段落译文（晚间列车）。",
+    "@@GRAMMAR",
+    "### 1. 名词修饰",
+    "> local ==transit== improvements",
+    "- explain: 名词作定语。",
+    "@@SENTENCES",
+    "### 1. 句子结构",
+    "> First opening paragraph about local transit improvements.",
+    "- core: First opening paragraph",
+    "@@PARAGRAPHS",
+    "- ¶1: 开篇说明。",
+    "@@END"
+  ].join("\n");
+
+  const page = await createReaderPage(browser);
+  await finishReaderLesson(page, duplicateLesson);
+
+  const ids = await page.evaluate(() => ({
+    p3Count: document.querySelectorAll("[id='p-3']").length,
+    p3SecondCount: document.querySelectorAll("[id='p-3-2']").length,
+    zh3Count: document.querySelectorAll("[id='zh-3']").length,
+    zh3SecondCount: document.querySelectorAll("[id='zh-3-2']").length,
+    toggleKeys: Array.from(document.querySelectorAll("#article button[data-tr]")).map((button) => button.dataset.tr)
+  }));
+  assert.deepStrictEqual(ids, {
+    p3Count: 1,
+    p3SecondCount: 1,
+    zh3Count: 1,
+    zh3SecondCount: 1,
+    toggleKeys: ["1", "3", "3-2"]
+  }, "重复 ¶3 段号应分配唯一槽位 ID 且不冲突");
+
+  await page.click("#article [data-tr='3']");
+  assert.strictEqual(await page.locator("#zh-3").isVisible(), true);
+  assert.strictEqual(await page.locator("#zh-3-2").isVisible(), false);
+  assert.match(await page.locator("#zh-3").textContent(), /第一个标号为 3/);
+
+  await page.click("#article [data-tr='3-2']");
+  assert.strictEqual(await page.locator("#zh-3").isVisible(), true);
+  assert.strictEqual(await page.locator("#zh-3-2").isVisible(), true);
+  assert.match(await page.locator("#zh-3-2").textContent(), /第二个标号为 3/);
+
+  await page.click("#article [data-tr='3']");
+  assert.strictEqual(await page.locator("#zh-3").isVisible(), false);
+  assert.strictEqual(await page.locator("#zh-3-2").isVisible(), true);
+  await page.close();
+}
+
+async function testReaderHotSyncsSettingsViaStorageOnChanged(browser) {
+  const page = await createReaderPage(browser, {
+    settings: {
+      apiUrl: "https://api.example.com/v1/chat/completions",
+      model: "old-slow-model",
+      disableThinking: true,
+      thinkingStrategy: "auto",
+      thinkingStrategyDetectionKey: ""
+    }
+  });
+  await finishReaderLesson(page, STUDY_LESSON);
+
+  await page.waitForFunction(() => document.getElementById("notices").textContent.includes("测试 API"));
+  assert.match(await page.locator("#footStatus").textContent(), /模型：old-slow-model/);
+
+  await page.evaluate(() => {
+    Object.assign(window.__readerSettings, {
+      model: "new-fast-model",
+      detectedThinkingStrategy: "omit",
+      thinkingStrategyDetectionKey: "https://api.example.com/v1/chat/completions\nnew-fast-model"
+    });
+    window.__emitStorageChange({
+      model: { oldValue: "old-slow-model", newValue: "new-fast-model" },
+      detectedThinkingStrategy: { oldValue: "", newValue: "omit" },
+      thinkingStrategyDetectionKey: {
+        oldValue: "",
+        newValue: "https://api.example.com/v1/chat/completions\nnew-fast-model"
+      }
+    }, "local");
+  });
+
+  await page.waitForFunction(() => document.getElementById("footStatus").textContent.includes("模型：new-fast-model"));
+  assert.doesNotMatch(await page.locator("#notices").textContent(), /测试 API/, "设置热同步后思考警告应立即清除");
+  await page.close();
+}
+
 async function testReaderParagraphTranslationAndVocabularyPopover(browser, viewport) {
   const page = await createReaderPage(browser, { viewport });
   await finishReaderLesson(page, STUDY_LESSON);
@@ -300,6 +484,8 @@ async function testReaderParagraphTranslationAndVocabularyPopover(browser, viewp
   await page.click("#popover [data-goto-vocab]");
   await page.waitForFunction(() => document.getElementById("popover").hidden === true);
   assert.strictEqual(await page.locator("#v-2").evaluate((card) => card.classList.contains("flash")), true);
+  assert.strictEqual(await page.locator("#v-2").getAttribute("tabindex"), "-1");
+  assert.strictEqual(await page.locator("#v-2").evaluate((card) => card === document.activeElement), true, "跳转词汇表后应聚焦目标词卡");
 
   await page.focus("#article mark.term[data-vocab='0']");
   await page.keyboard.press("Enter");
@@ -393,6 +579,11 @@ async function testReaderShowsBlockingStates(browser) {
   assert.strictEqual(await missing.locator("#stateRetry").isVisible(), false);
   assert.strictEqual(await missing.locator("#paper").isVisible(), false);
   assert.strictEqual(await missing.locator("#actionButton").isDisabled(), true);
+  assert.deepStrictEqual(
+    await missing.locator("[data-level]").evaluateAll((buttons) => buttons.map((button) => button.disabled)),
+    [true, true, true, true],
+    "source-missing 阻断态必须禁用全部级别按钮"
+  );
   assert.strictEqual(await missing.locator("#study-VOCAB").isVisible(), false);
   await missing.close();
 
@@ -450,7 +641,28 @@ async function testReaderStopAndNotices(browser) {
   await page.waitForFunction(() => document.getElementById("notices").textContent.includes("已停止生成"));
   assert.strictEqual(await page.locator("#actionButton").textContent(), "重新生成");
   assert.strictEqual(await page.locator("#article p[data-n='1']").count(), 1, "停止后保留已生成的内容");
+  for (const sectionId of ["#study-VOCAB", "#study-GRAMMAR", "#study-SENTENCES", "#study-PARAGRAPHS", "#study-TRANSLATION"]) {
+    assert.strictEqual(await page.locator(sectionId).isVisible(), false, `手动停止后未生成的 ${sectionId} 应隐藏`);
+  }
+  assert.doesNotMatch(await page.locator("body").innerText(), /AI 没有返回这一部分/, "手动停止后不应误报 AI 没有返回章节");
   await page.close();
+
+  const partialStop = await createReaderPage(browser);
+  await waitForReaderStart(partialStop);
+  const grammarIndex = STUDY_LESSON.indexOf("@@GRAMMAR\n");
+  await partialStop.evaluate((partial) => {
+    window.__emitForLastStart({ type: "source", title: "Partial lesson", url: "https://example.com/part", source: "page", chars: 900, cut: false });
+    window.__emitForLastStart({ type: "started" });
+    window.__emitForLastStart({ type: "delta", delta: partial });
+  }, STUDY_LESSON.slice(0, grammarIndex));
+  await partialStop.waitForFunction(() => document.querySelectorAll("#study-VOCAB .vocab-card").length === 4);
+  await partialStop.click("#actionButton");
+  await partialStop.waitForFunction(() => document.getElementById("notices").textContent.includes("已停止生成"));
+  assert.strictEqual(await partialStop.locator("#study-VOCAB").isVisible(), true, "已生成的词汇章节停止后应保留");
+  for (const sectionId of ["#study-GRAMMAR", "#study-SENTENCES", "#study-PARAGRAPHS"]) {
+    assert.strictEqual(await partialStop.locator(sectionId).isVisible(), false, `未生成的 ${sectionId} 停止后应隐藏`);
+  }
+  await partialStop.close();
 
   const repeated = await createReaderPage(browser);
   await finishReaderLesson(repeated, STUDY_LESSON.replace("@@END", ""), { done: { finishReason: "repetition", repetition: true } });
@@ -488,14 +700,19 @@ async function testReaderPrintsLesson(browser) {
   await page.focus("#article mark.term[data-vocab='1']");
   await page.keyboard.press("Enter");
   await page.emulateMedia({ media: "print", colorScheme: "dark" });
-  for (const selector of [".toolbar", "#studyNav", "#popover", "#article [data-tr='1']", "#study-TRANSLATION .section-toggle"]) {
+  for (const selector of [".toolbar", "#studyNav", "#popover", "#article [data-tr='1']", "#study-TRANSLATION .section-toggle", ".legend-translate"]) {
     assert.strictEqual(await page.locator(selector).isVisible(), false, `${selector} 不应出现在打印中`);
   }
   for (const selector of ["#paper", "#study-VOCAB", "#study-GRAMMAR", "#study-SENTENCES", "#study-PARAGRAPHS", "#study-TRANSLATION", "#translationBody", "#zh-2"]) {
     assert.strictEqual(await page.locator(selector).isVisible(), true, `${selector} 打印时应保留`);
   }
-  assert.deepStrictEqual(await page.evaluate(() => {
+  const printStyle = await page.evaluate(() => {
     const term = getComputedStyle(document.querySelector("#article mark.term"));
+    const p1 = document.querySelector("#article p[data-n='1']");
+    const p1Style = getComputedStyle(p1);
+    const p1Before = getComputedStyle(p1, "::before");
+    const p1Rect = p1.getBoundingClientRect();
+    const beforeLeft = parseFloat(p1Before.left);
     return {
       background: getComputedStyle(document.body).backgroundColor,
       termBackground: term.backgroundColor,
@@ -503,10 +720,59 @@ async function testReaderPrintsLesson(browser) {
       hasKeyHighlight: getComputedStyle(document.querySelector("#article strong.key")).textDecorationLine.includes("underline"),
       termOutline: getComputedStyle(document.querySelector("#article mark.term.active")).outlineStyle,
       termShadow: getComputedStyle(document.querySelector("#article mark.term.active")).boxShadow,
-      sectionBreak: getComputedStyle(document.querySelector(".study h2")).breakAfter
+      sectionBreak: getComputedStyle(document.querySelector(".study h2")).breakAfter,
+      p1PaddingLeft: parseFloat(p1Style.paddingLeft),
+      p1BeforeDisplay: p1Before.display,
+      p1BeforeLeft: beforeLeft,
+      p1BeforeViewportLeft: p1Rect.left + beforeLeft,
+      translationBodyBreakInside: getComputedStyle(document.getElementById("translationBody")).breakInside,
+      translationParagraphBreakInside: getComputedStyle(document.querySelector("#translationBody p")).breakInside,
+      vocabCardBreakInside: getComputedStyle(document.querySelector(".vocab-card")).breakInside
     };
-  }), { background: "rgb(255, 255, 255)", termBackground: "rgb(242, 234, 216)", printColorAdjust: "exact", hasKeyHighlight: true, termOutline: "none", termShadow: "none", sectionBreak: "avoid" });
+  });
+  assert.deepStrictEqual({
+    background: printStyle.background,
+    termBackground: printStyle.termBackground,
+    printColorAdjust: printStyle.printColorAdjust,
+    hasKeyHighlight: printStyle.hasKeyHighlight,
+    termOutline: printStyle.termOutline,
+    termShadow: printStyle.termShadow,
+    sectionBreak: printStyle.sectionBreak
+  }, { background: "rgb(255, 255, 255)", termBackground: "rgb(242, 234, 216)", printColorAdjust: "exact", hasKeyHighlight: true, termOutline: "none", termShadow: "none", sectionBreak: "avoid" });
+  assert.ok(printStyle.p1PaddingLeft >= 24, `打印态段落应预留段号左边距：${printStyle.p1PaddingLeft}`);
+  assert.notStrictEqual(printStyle.p1BeforeDisplay, "none", "打印态段号不应被隐藏");
+  assert.ok(printStyle.p1BeforeLeft >= 0 && printStyle.p1BeforeViewportLeft >= 0, `打印态段号 left 必须 >= 0 且不被裁切：${JSON.stringify(printStyle)}`);
+  assert.notStrictEqual(printStyle.translationBodyBreakInside, "avoid", "#translationBody 不应设置 break-inside: avoid");
+  assert.strictEqual(printStyle.translationParagraphBreakInside, "avoid");
+  assert.strictEqual(printStyle.vocabCardBreakInside, "avoid");
   assert.strictEqual(await page.locator("#zh-1").isVisible(), false, "打印只带出已展开的段落译文");
+
+  await page.setViewportSize({ width: 600, height: 800 });
+  const narrowPrint = await page.evaluate(() => {
+    const p1 = document.querySelector("#article p[data-n='1']");
+    const before = getComputedStyle(p1, "::before");
+    return {
+      display: before.display,
+      left: parseFloat(before.left),
+      viewportLeft: p1.getBoundingClientRect().left + parseFloat(before.left)
+    };
+  });
+  assert.notStrictEqual(narrowPrint.display, "none", "窄页打印态也应显示段号");
+  assert.ok(narrowPrint.left >= 0 && narrowPrint.viewportLeft >= 0, `窄页打印态段号不应左裁切：${JSON.stringify(narrowPrint)}`);
+  await page.close();
+}
+
+async function testReaderDarkModeContrast(browser) {
+  const page = await createReaderPage(browser, { colorScheme: "dark" });
+  await finishReaderLesson(page, STUDY_LESSON);
+
+  const contrast = await measureElementContrast(page, [
+    { name: "actionButton", selector: "#actionButton" },
+    { name: "paragraphNumber", selector: "#article p[data-n='1']", pseudo: "::before", bgSelector: ".paper" }
+  ]);
+  for (const item of contrast) {
+    assert.ok(item.minRatio >= 4.5, `reader dark mode ${item.name} contrast must be >= 4.5:1, got ${JSON.stringify(item)}`);
+  }
   await page.close();
 }
 
@@ -557,6 +823,9 @@ async function finishReaderLesson(page, text, options = {}) {
 
 async function createReaderPage(browser, options = {}) {
   const page = await browser.newPage({ viewport: options.viewport || { width: 1366, height: 900 } });
+  if (options.colorScheme) {
+    await page.emulateMedia({ colorScheme: options.colorScheme });
+  }
   const html = readHtml("reader.html");
   // 阅读页依赖 location.search 里的原文 ID，用一个假地址托管页面，避免 about:blank 不能带查询参数。
   await page.route("https://reader.test/**", (route) => route.fulfill({
@@ -584,6 +853,11 @@ async function createReaderPage(browser, options = {}) {
       const values = Array.isArray(substitutions) ? substitutions : [substitutions];
       return template.replace(/\$(\d+)/g, (_, index) => values[Number(index) - 1] ?? "");
     };
+    window.__readerSettings = { model: "test-model", disableThinking: true, thinkingStrategy: "omit", ...(settings || {}) };
+    window.__storageChangeListeners = [];
+    window.__emitStorageChange = (changes, areaName = "local") => {
+      window.__storageChangeListeners.forEach((listener) => listener(changes, areaName));
+    };
     window.__portMessages = [];
     window.__storageUpdates = [];
     window.__ports = [];
@@ -596,6 +870,11 @@ async function createReaderPage(browser, options = {}) {
     window.chrome = {
       i18n: { getMessage: getLocaleMessage },
       storage: {
+        onChanged: {
+          addListener(listener) {
+            window.__storageChangeListeners.push(listener);
+          }
+        },
         local: {
           async get(defaults) {
             return { ...defaults, ...(stored || {}) };
@@ -611,7 +890,7 @@ async function createReaderPage(browser, options = {}) {
         },
         async sendMessage(request) {
           if (request.action === "get_settings") {
-            return { model: "test-model", disableThinking: true, thinkingStrategy: "omit", ...(settings || {}) };
+            return { ...window.__readerSettings };
           }
           return { ok: true };
         },
@@ -1089,6 +1368,257 @@ async function testPopupLocalizedLayoutsDoNotOverflow(browser) {
     assert.doesNotMatch(result.text, /Status No Tab|Auto Save|Viewport Only|Unsupported Hint/);
     await page.close();
   }
+}
+
+async function testPopupFourLocalesHeightAndStatsFit(browser) {
+  const allLocaleMessages = readAllLocaleMessages();
+  for (const uiLanguage of ["zh_CN", "zh_TW", "en", "ja"]) {
+    for (const configured of [false, true]) {
+      const page = await createPopupPage(browser, {
+        viewport: { width: 344, height: 600 },
+        localeMessages: allLocaleMessages[uiLanguage],
+        settings: configured
+          ? {
+            uiLanguage,
+            provider: "deepseek",
+            apiKey: "saved-key",
+            model: "deepseek-chat",
+            sourceLanguage: "English",
+            targetLanguage: "简体中文",
+            autoTranslate: true,
+            disableThinking: true,
+            thinkingStrategy: "auto"
+          }
+          : {
+            uiLanguage,
+            provider: "openai",
+            apiKey: "",
+            model: "gpt-4o-mini",
+            sourceLanguage: "English",
+            targetLanguage: "简体中文",
+            autoTranslate: false,
+            disableThinking: true,
+            thinkingStrategy: "auto"
+          },
+        pageStats: configured
+          ? {
+            ok: true,
+            active: true,
+            stats: {
+              translated: 12,
+              cacheHits: 4,
+              apiRequested: 8,
+              skippedBudget: 2,
+              failed: 1,
+              translationVisible: true
+            }
+          }
+          : {
+            ok: true,
+            active: false,
+            stats: {
+              translated: 0,
+              cacheHits: 0,
+              apiRequested: 0,
+              skippedBudget: 0,
+              failed: 0,
+              translationVisible: true
+            }
+          }
+      });
+
+      await page.waitForFunction(() => document.querySelectorAll("#stats .stat").length === 5);
+      await page.waitForFunction((isConfigured) => (
+        document.getElementById("configNotice").hidden === isConfigured
+      ), configured);
+
+      const metrics = await page.evaluate(() => {
+        const doc = document.documentElement;
+        const bodyRect = document.body.getBoundingClientRect();
+        const statsContainer = document.getElementById("stats");
+        const statsRect = statsContainer.getBoundingClientRect();
+        const statItems = Array.from(document.querySelectorAll("#stats .stat")).map((stat) => {
+          const rect = stat.getBoundingClientRect();
+          const label = stat.querySelector("span");
+          const value = stat.querySelector("strong");
+          return {
+            label: label.textContent,
+            value: value.textContent,
+            labelScrollWidth: label.scrollWidth,
+            labelClientWidth: label.clientWidth,
+            labelHeight: Math.round(label.getBoundingClientRect().height * 10) / 10,
+            valueScrollWidth: value.scrollWidth,
+            valueClientWidth: value.clientWidth,
+            insideContainer: rect.left >= statsRect.left - 1 && rect.right <= statsRect.right + 1
+          };
+        });
+        const overflowSelectors = [
+          ".brand-bar",
+          ".config-notice",
+          ".summary-panel",
+          ".switch-row",
+          ".mode-panel",
+          ".stats",
+          ".action-hint",
+          ".button-row"
+        ];
+        const offenders = overflowSelectors
+          .flatMap((selector) => Array.from(document.querySelectorAll(selector)))
+          .filter((node) => !node.hidden && node.getBoundingClientRect().width > 0)
+          .map((node) => ({
+            selector: node.id ? `#${node.id}` : node.className,
+            right: Math.round(node.getBoundingClientRect().right * 10) / 10
+          }))
+          .filter((item) => item.right > bodyRect.right + 1);
+        return {
+          docScrollHeight: doc.scrollHeight,
+          docClientHeight: doc.clientHeight,
+          bodyScrollHeight: document.body.scrollHeight,
+          bodyHeight: Math.ceil(bodyRect.height),
+          docClientWidth: doc.clientWidth,
+          docScrollWidth: doc.scrollWidth,
+          bodyClientWidth: document.body.clientWidth,
+          bodyScrollWidth: document.body.scrollWidth,
+          actionHintHidden: document.getElementById("actionHint").hidden,
+          statItems,
+          offenders
+        };
+      });
+
+      const tag = `${uiLanguage}/${configured ? "configured" : "unconfigured"}`;
+      assert.ok(metrics.bodyScrollHeight <= 585 && metrics.bodyHeight <= 585, `${tag} popup height must be <= 585px, got ${JSON.stringify(metrics)}`);
+      assert.ok(metrics.docScrollHeight <= metrics.docClientHeight + 1, `${tag} popup must not require vertical scroll in 600px viewport: ${JSON.stringify(metrics)}`);
+      assert.ok(metrics.docScrollWidth <= metrics.docClientWidth + 1 && metrics.bodyScrollWidth <= metrics.bodyClientWidth + 1, `${tag} popup horizontal overflow: ${JSON.stringify(metrics)}`);
+      assert.deepStrictEqual(metrics.offenders, [], `${tag} popup children overflow: ${JSON.stringify(metrics.offenders)}`);
+      assert.strictEqual(metrics.actionHintHidden, !configured, `${tag} actionHint visibility mismatch`);
+      assert.strictEqual(metrics.statItems.length, 5, `${tag} must render 5 stats`);
+      for (const item of metrics.statItems) {
+        assert.strictEqual(item.insideContainer, true, `${tag} stat outside container: ${JSON.stringify(item)}`);
+        assert.ok(item.labelScrollWidth <= item.labelClientWidth + 1, `${tag} stat label clipped: ${JSON.stringify(item)}`);
+        assert.ok(item.labelHeight <= 18, `${tag} stat label wrapped unexpectedly: ${JSON.stringify(item)}`);
+        assert.ok(item.valueScrollWidth <= item.valueClientWidth + 1, `${tag} stat value clipped: ${JSON.stringify(item)}`);
+      }
+      await page.close();
+    }
+  }
+}
+
+async function testPopupDangerButtonStyleAndDarkContrast(browser) {
+  for (const colorScheme of ["light", "dark"]) {
+    const page = await createPopupPage(browser, {
+      viewport: { width: 344, height: 600 },
+      colorScheme,
+      settings: {
+        provider: "deepseek",
+        apiKey: "saved-key",
+        model: "deepseek-chat"
+      },
+      pageStats: {
+        ok: true,
+        active: false,
+        stats: { translated: 3, failed: 0, translationVisible: true }
+      }
+    });
+    await page.waitForFunction(() => document.getElementById("clear").disabled === false);
+
+    const dangerStyle = await page.locator("#clear").evaluate((button) => {
+      const style = getComputedStyle(button);
+      return {
+        borderTopWidth: parseFloat(style.borderTopWidth),
+        borderTopStyle: style.borderTopStyle,
+        boxShadow: style.boxShadow
+      };
+    });
+    assert.ok(dangerStyle.borderTopWidth >= 1 && dangerStyle.borderTopStyle !== "none", `${colorScheme} button.danger must have a visible border: ${JSON.stringify(dangerStyle)}`);
+    assert.strictEqual(dangerStyle.boxShadow, "none", `${colorScheme} button.danger must not inherit blue shadow: ${JSON.stringify(dangerStyle)}`);
+
+    if (colorScheme === "dark") {
+      const contrast = await measureElementContrast(page, [
+        { name: "idleBadge", selector: "#stateBadge" },
+        { name: "primaryToggle", selector: "#toggle" }
+      ]);
+      for (const item of contrast) {
+        assert.ok(item.minRatio >= 4.5, `popup dark mode ${item.name} contrast must be >= 4.5:1, got ${JSON.stringify(item)}`);
+      }
+    }
+    await page.close();
+  }
+
+  const darkActive = await createPopupPage(browser, {
+    viewport: { width: 344, height: 600 },
+    colorScheme: "dark",
+    settings: { apiKey: "saved-key", model: "deepseek-chat" },
+    pageStats: { ok: true, active: true, stats: { translated: 2, failed: 0, translationVisible: true } }
+  });
+  await darkActive.waitForFunction(() => document.getElementById("stateBadge").classList.contains("is-active"));
+  const [activeBadge] = await measureElementContrast(darkActive, [{ name: "activeBadge", selector: "#stateBadge" }]);
+  assert.ok(activeBadge.minRatio >= 4.5, `popup dark active badge contrast must be >= 4.5:1, got ${JSON.stringify(activeBadge)}`);
+  await darkActive.close();
+
+  const darkUnconfigured = await createPopupPage(browser, {
+    viewport: { width: 344, height: 600 },
+    colorScheme: "dark",
+    settings: { apiKey: "", model: "gpt-4o-mini" },
+    pageStats: { ok: true, active: false, stats: { translated: 0, failed: 0, translationVisible: true } }
+  });
+  await darkUnconfigured.waitForFunction(() => document.getElementById("configNotice").hidden === false);
+  const unconfiguredContrast = await measureElementContrast(darkUnconfigured, [
+    { name: "warningBadge", selector: "#stateBadge" },
+    { name: "quickOptionsButton", selector: "#quickOptions" }
+  ]);
+  for (const item of unconfiguredContrast) {
+    assert.ok(item.minRatio >= 4.5, `popup dark unconfigured ${item.name} contrast must be >= 4.5:1, got ${JSON.stringify(item)}`);
+  }
+  await darkUnconfigured.close();
+}
+
+async function testPopupActivePollingAndErrorStatus(browser) {
+  const page = await createPopupPage(browser, {
+    settings: {
+      apiKey: "saved-key",
+      model: "test-model"
+    },
+    actionResponses: {
+      open_study_mode: { ok: false, error: "当前页面暂无可精读内容" }
+    },
+    pageStats: [
+      {
+        ok: true,
+        active: true,
+        stats: { translated: 0, cacheHits: 0, apiRequested: 0, skippedBudget: 0, failed: 0, translationVisible: true }
+      },
+      {
+        ok: true,
+        active: true,
+        stats: { translated: 5, cacheHits: 2, apiRequested: 3, skippedBudget: 0, failed: 0, translationVisible: true }
+      },
+      {
+        ok: true,
+        active: false,
+        stats: { translated: 5, cacheHits: 2, apiRequested: 3, skippedBudget: 0, failed: 0, translationVisible: true }
+      }
+    ]
+  });
+
+  await page.waitForFunction(() => document.getElementById("stateBadge").textContent === "翻译中");
+  assert.strictEqual(await page.locator("#visibility").isDisabled(), true, "初始译文数为 0 时隐藏按钮应禁用");
+  assert.strictEqual(await page.locator("#clear").isDisabled(), true, "初始译文数为 0 时清除按钮应禁用");
+  assert.strictEqual(await page.locator("#stats .stat strong").first().textContent(), "0");
+
+  await page.waitForFunction(() => document.querySelector("#stats .stat strong")?.textContent === "5", null, { timeout: 4000 });
+  assert.strictEqual(await page.locator("#visibility").isDisabled(), false, "active 期间轮询刷新出译文后隐藏按钮应自动可用");
+  assert.strictEqual(await page.locator("#clear").isDisabled(), false, "active 期间轮询刷新出译文后清除按钮应自动可用");
+
+  await page.waitForFunction(() => document.getElementById("stateBadge").textContent === "待机", null, { timeout: 4000 });
+  assert.strictEqual(await page.locator("#toggle").textContent(), "开始翻译");
+
+  await page.click("#study");
+  await page.waitForFunction(() => document.getElementById("status").classList.contains("is-error"));
+  assert.match(await page.locator("#status").textContent(), /当前页面暂无可精读内容/);
+
+  await page.click("[data-display-mode='translation-first']");
+  await page.waitForFunction(() => !document.getElementById("status").classList.contains("is-error"));
+  await page.close();
 }
 
 async function testPopupKeepsStableChromePopupWidth(browser) {
@@ -1686,6 +2216,198 @@ async function testOptionsPagehideFlushesPendingApiKey(browser) {
   await page.close();
 }
 
+async function testOptionsCleanPagehideDoesNotOverwriteStorage(browser) {
+  const page = await createOptionsPage(browser, {
+    settings: {
+      apiKey: "saved-key",
+      autoTranslate: false,
+      displayMode: "bilingual"
+    }
+  });
+
+  await page.waitForFunction(() => document.getElementById("apiKey").value === "saved-key");
+  assert.strictEqual(await page.evaluate(() => window.__setCalls.length), 0);
+
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("pagehide"));
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.waitForTimeout(100);
+
+  assert.strictEqual(await page.evaluate(() => window.__setCalls.length), 0, "未编辑选项页触发 pagehide/hidden 不应回写覆盖外部存储改动");
+  await page.close();
+}
+
+async function testOptionsStorageOnChangedSyncsWithoutClobberingDirty(browser) {
+  const page = await createOptionsPage(browser, {
+    settings: {
+      apiKey: "saved-key",
+      model: "gpt-4o-mini",
+      autoTranslate: false,
+      displayMode: "bilingual"
+    }
+  });
+
+  await page.waitForFunction(() => document.getElementById("model").value === "gpt-4o-mini");
+  assert.strictEqual(await page.locator("#autoTranslate").isChecked(), false);
+  assert.strictEqual(await page.locator("#displayMode").inputValue(), "bilingual");
+
+  await page.evaluate(() => {
+    const modelInput = document.getElementById("model");
+    modelInput.value = "unsaved-local-model";
+    modelInput.dispatchEvent(new Event("input", { bubbles: true }));
+    window.__emitStorageChange({
+      autoTranslate: { oldValue: false, newValue: true },
+      displayMode: { oldValue: "bilingual", newValue: "translation-first" },
+      model: { oldValue: "gpt-4o-mini", newValue: "external-model" }
+    }, "local");
+  });
+
+  await page.waitForFunction(() => (
+    document.getElementById("autoTranslate").checked === true
+    && document.getElementById("displayMode").value === "translation-first"
+  ));
+  assert.strictEqual(await page.locator("#model").inputValue(), "unsaved-local-model", "外部 storage.onChanged 不得覆盖用户未保存的脏字段");
+
+  await page.evaluate(() => {
+    window.__emitStorageChange({
+      autoTranslate: { oldValue: true, newValue: false }
+    }, "sync");
+  });
+  await page.waitForTimeout(80);
+  assert.strictEqual(await page.locator("#autoTranslate").isChecked(), true, "非 local 区域的 storage.onChanged 应忽略");
+  await page.close();
+}
+
+async function testOptionsLocalProviderAndUiLanguageStatusSync(browser) {
+  const page = await createOptionsPage(browser);
+
+  assert.strictEqual(await page.locator("#customEndpointFields").isVisible(), false);
+  await page.selectOption("#provider", "local");
+  assert.strictEqual(await page.locator("#customEndpointFields").isVisible(), true, "选择 local 必须显示 #customEndpointFields");
+  assert.strictEqual(await page.locator("#apiUrl").inputValue(), "http://localhost:8000/v1/chat/completions");
+  assert.strictEqual(await page.locator("#model").inputValue(), "Qwen/Qwen3-8B");
+  assert.strictEqual(await page.locator("#advancedSettings").getAttribute("open"), null);
+
+  await page.selectOption("#provider", "deepseek");
+  assert.strictEqual(await page.locator("#customEndpointFields").isVisible(), false);
+
+  await page.selectOption("#sourceLanguage", "Japanese");
+  await page.selectOption("#targetLanguage", "简体中文");
+  await page.waitForFunction(() => document.getElementById("languageStatus").textContent.includes("日语 -> 简体中文"));
+
+  await page.click("#advancedSettings summary");
+  await page.selectOption("#uiLanguage", "en");
+  await page.waitForFunction(() => document.querySelector("[data-i18n='optionsTitle']").textContent === "DualRead AI Settings");
+  const enDirection = await page.locator("#languageStatus").textContent();
+  assert.match(enDirection, /Japanese -> Simplified Chinese/, `切换界面语言后 #languageStatus 不应被初始占位覆盖：${enDirection}`);
+
+  await page.selectOption("#sourceLanguage", "English");
+  await page.selectOption("#targetLanguage", "English");
+  await page.waitForFunction(() => document.getElementById("languageStatus").classList.contains("is-warning"));
+  await page.selectOption("#uiLanguage", "ja");
+  await page.waitForFunction(() => document.querySelector("[data-i18n='optionsTitle']").textContent === "DualRead AI 設定");
+  assert.strictEqual(await page.locator("#languageStatus").evaluate((node) => node.classList.contains("is-warning")), true, "切换界面语言后应保留同语种告警状态");
+  assert.match(await page.locator("#languageStatus").textContent(), /英語/);
+  await page.close();
+
+  const savedLocalPage = await createOptionsPage(browser, {
+    settings: {
+      provider: "local",
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "qwen3:8b"
+    }
+  });
+  await savedLocalPage.waitForFunction(() => document.getElementById("provider").value === "local");
+  assert.strictEqual(await savedLocalPage.locator("#customEndpointFields").isVisible(), true, "已保存 local 配置加载后应直接显示 #customEndpointFields");
+  await savedLocalPage.close();
+}
+
+async function testOptionsConcurrencyClampAndInvalidApiUrlGuard(browser) {
+  const page = await createOptionsPage(browser, {
+    settings: {
+      provider: "custom",
+      apiUrl: "https://api.example.com/v1/chat/completions",
+      apiKey: "saved-key",
+      model: "test-model"
+    }
+  });
+
+  await page.waitForFunction(() => document.getElementById("provider").value === "custom");
+  await page.click("#advancedSettings summary");
+
+  await page.evaluate(() => {
+    const input = document.getElementById("maxConcurrentBatches");
+    input.value = "0";
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForFunction(() => window.__lastSavedSettings?.maxConcurrentBatches === 1);
+  assert.strictEqual(await page.locator("#maxConcurrentBatches").inputValue(), "1", "并发数输入 0 应回写为 1");
+
+  await page.evaluate(() => {
+    const input = document.getElementById("maxConcurrentBatches");
+    input.value = "5";
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForFunction(() => window.__lastSavedSettings?.maxConcurrentBatches === 3);
+  assert.strictEqual(await page.locator("#maxConcurrentBatches").inputValue(), "3", "并发数输入 5 应回写为 3");
+
+  await page.evaluate(() => {
+    window.__setCalls.length = 0;
+    window.__runtimeMessages.length = 0;
+  });
+
+  for (const invalidUrl of ["ftp://bad.example/v1/chat/completions", "api.example.com/v1/chat/completions"]) {
+    await page.evaluate((value) => {
+      const input = document.getElementById("apiUrl");
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    }, invalidUrl);
+
+    await page.waitForFunction(() => document.getElementById("message").classList.contains("is-error"));
+    assert.strictEqual(await page.locator("#apiUrl").getAttribute("aria-invalid"), "true", `非法 apiUrl (${invalidUrl}) 应标记 aria-invalid`);
+    assert.strictEqual(await page.locator("#test").isDisabled(), true, `非法 apiUrl (${invalidUrl}) 必须禁用测试按钮`);
+    assert.strictEqual(await page.locator("#setupStatus").evaluate((node) => node.classList.contains("is-incomplete")), true);
+    assert.match(await page.locator("#message").textContent(), /http:\/\/|https:\/\//);
+    assert.strictEqual(await page.locator("#message").evaluate((node) => node.classList.contains("is-expanded")), true);
+    assert.strictEqual(await page.evaluate(() => window.__setCalls.length), 0, `非法 apiUrl (${invalidUrl}) 不得落盘保存`);
+
+    await page.focus("#apiUrl");
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(80);
+    assert.strictEqual(await page.evaluate(() => window.__runtimeMessages.some((message) => message.action === "test_api")), false, "非法 apiUrl 下按 Enter 不得发起 test_api");
+  }
+
+  await page.evaluate(() => {
+    const input = document.getElementById("apiUrl");
+    input.value = "https://valid.example/v1/chat/completions";
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForFunction(() => window.__lastSavedSettings?.apiUrl === "https://valid.example/v1/chat/completions");
+  assert.strictEqual(await page.locator("#apiUrl").getAttribute("aria-invalid"), "false");
+  assert.strictEqual(await page.locator("#test").isDisabled(), false);
+  await page.close();
+}
+
+async function testOptionsDarkModePrimaryButtonContrast(browser) {
+  const page = await createOptionsPage(browser, {
+    colorScheme: "dark",
+    settings: {
+      apiKey: "saved-key",
+      model: "gpt-4o-mini"
+    }
+  });
+  await page.waitForFunction(() => document.getElementById("test").disabled === false);
+
+  const [primaryButton] = await measureElementContrast(page, [
+    { name: "testApiButton", selector: "#test" }
+  ]);
+  assert.ok(primaryButton.minRatio >= 4.5, `options dark mode primary button contrast must be >= 4.5:1, got ${JSON.stringify(primaryButton)}`);
+  await page.close();
+}
+
 async function testOptionsDisablesTestButtonWhilePending(browser) {
   const page = await createOptionsPage(browser);
 
@@ -1879,10 +2601,13 @@ async function testOptionsResetPromptRequiresConfirm(browser) {
 }
 
 async function createPopupPage(browser, options = {}) {
-  const page = await browser.newPage();
+  const page = await browser.newPage(options.viewport ? { viewport: options.viewport } : undefined);
+  if (options.colorScheme) {
+    await page.emulateMedia({ colorScheme: options.colorScheme });
+  }
   await page.setContent(readHtml("popup.html"));
   const allLocaleMessages = readAllLocaleMessages();
-  await page.evaluate(({ pageStats, settings, autoTranslateResponse, tabUrl, deferredAction, storageSetError, runtimeErrorAction, runtimeErrorMessage, runtimeThrowEmpty, localeMessages, allLocaleMessages }) => {
+  await page.evaluate(({ pageStats, settings, autoTranslateResponse, actionResponses, tabUrl, deferredAction, storageSetError, runtimeErrorAction, runtimeErrorMessage, runtimeThrowEmpty, localeMessages, allLocaleMessages }) => {
     const nativeFetch = window.fetch.bind(window);
     window.fetch = async (url, fetchOptions) => {
       const match = String(url || "").match(/^locale:\/\/_locales\/([^/]+)\/messages\.json$/);
@@ -1953,6 +2678,9 @@ async function createPopupPage(browser, options = {}) {
               window.__resolvePopupAction = resolve;
             });
           }
+          if (actionResponses && Object.prototype.hasOwnProperty.call(actionResponses, request.action)) {
+            return actionResponses[request.action];
+          }
           if (request.action === "auto_translate_tab") return autoTranslateResponse || { ok: true, active: true, content: { count: 0 } };
           return { ok: true, active: false, content: { count: 0 } };
         },
@@ -1963,6 +2691,7 @@ async function createPopupPage(browser, options = {}) {
     pageStats: options.pageStats,
     settings: options.settings,
     autoTranslateResponse: options.autoTranslateResponse,
+    actionResponses: options.actionResponses,
     tabUrl: options.tabUrl,
     deferredAction: options.deferredAction,
     storageSetError: options.storageSetError,
@@ -1978,7 +2707,10 @@ async function createPopupPage(browser, options = {}) {
 }
 
 async function createOptionsPage(browser, options = {}) {
-  const page = await browser.newPage();
+  const page = await browser.newPage(options.viewport ? { viewport: options.viewport } : undefined);
+  if (options.colorScheme) {
+    await page.emulateMedia({ colorScheme: options.colorScheme });
+  }
   await page.setContent(readHtml("options.html"));
   const allLocaleMessages = readAllLocaleMessages();
   await page.evaluate(({ allLocaleMessages, runtimeErrorAction, runtimeErrorMessage, runtimeThrowEmpty, storageGetError, settings }) => {
@@ -2000,6 +2732,10 @@ async function createOptionsPage(browser, options = {}) {
     window.__runtimeMessages = [];
     window.__confirmCalls = [];
     window.__confirmResult = true;
+    window.__storageChangeListeners = [];
+    window.__emitStorageChange = (changes, areaName = "local") => {
+      window.__storageChangeListeners.forEach((listener) => listener(changes, areaName));
+    };
     window.__resolveTestApi = (response) => resolveTestApi(response);
     window.__rejectTestApi = (error) => rejectTestApi(error);
     window.confirm = (message) => {
@@ -2008,6 +2744,11 @@ async function createOptionsPage(browser, options = {}) {
     };
     window.chrome = {
       storage: {
+        onChanged: {
+          addListener(listener) {
+            window.__storageChangeListeners.push(listener);
+          }
+        },
         local: {
           async get(defaults) {
             if (storageGetError) throw new Error(storageGetError);
@@ -2052,6 +2793,95 @@ async function createOptionsPage(browser, options = {}) {
   await page.evaluate(readText("shared.js"));
   await page.evaluate(readText("options.js"));
   return page;
+}
+
+async function measureElementContrast(page, specs) {
+  return page.evaluate((items) => {
+    const parseColor = (raw) => {
+      const match = String(raw || "").match(/rgba?\(([^)]+)\)/i);
+      if (!match) return null;
+      const parts = match[1].replace(/\//g, " ").split(/[,\s]+/).filter(Boolean).map(Number);
+      if (parts.length < 3 || parts.some((value) => Number.isNaN(value))) return null;
+      return { r: parts[0], g: parts[1], b: parts[2], a: parts.length >= 4 ? parts[3] : 1 };
+    };
+    const extractLinearGradientStops = (bgImage) => {
+      const text = String(bgImage || "");
+      const linearMatch = text.match(/linear-gradient\(([^)]*(?:\([^)]*\)[^)]*)*)\)/i);
+      if (!linearMatch) return [];
+      const colors = [];
+      const matches = linearMatch[1].matchAll(/rgba?\([^)]+\)/gi);
+      for (const found of matches) {
+        const parsed = parseColor(found[0]);
+        if (parsed && parsed.a > 0) colors.push(parsed);
+      }
+      return colors;
+    };
+    const composite = (fg, bg) => ({
+      r: fg.r * fg.a + bg.r * (1 - fg.a),
+      g: fg.g * fg.a + bg.g * (1 - fg.a),
+      b: fg.b * fg.a + bg.b * (1 - fg.a),
+      a: 1
+    });
+    const luminance = ({ r, g, b }) => {
+      const channel = (v) => {
+        const c = v / 255;
+        return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+    };
+    const ratio = (c1, c2) => {
+      const l1 = luminance(c1);
+      const l2 = luminance(c2);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const resolveBackgroundCandidates = (element) => {
+      const chain = [];
+      for (let node = element; node && node.nodeType === Node.ELEMENT_NODE; node = node.parentElement) {
+        chain.unshift(node);
+      }
+      const isDark = window.matchMedia?.("(prefers-color-scheme: dark)")?.matches;
+      let candidates = [isDark ? { r: 9, g: 17, b: 30, a: 1 } : { r: 255, g: 255, b: 255, a: 1 }];
+      for (const node of chain) {
+        const style = getComputedStyle(node);
+        const bgColor = parseColor(style.backgroundColor);
+        const gradientStops = extractLinearGradientStops(style.backgroundImage);
+        const layers = [];
+        if (bgColor && bgColor.a > 0) layers.push(bgColor);
+        if (gradientStops.length > 0) {
+          const next = [];
+          for (const stop of gradientStops) {
+            for (const base of candidates) {
+              const withSolid = bgColor && bgColor.a > 0 ? composite(bgColor, base) : base;
+              next.push(composite(stop, withSolid));
+            }
+          }
+          candidates = next;
+        } else if (layers.length > 0) {
+          candidates = candidates.map((base) => composite(layers[0], base));
+        }
+      }
+      return candidates;
+    };
+
+    return items.map((spec) => {
+      const target = document.querySelector(spec.selector);
+      if (!target) throw new Error(`Missing contrast target: ${spec.selector}`);
+      const fgStyle = spec.pseudo ? getComputedStyle(target, spec.pseudo) : getComputedStyle(target);
+      const fg = parseColor(fgStyle.color);
+      const bgNode = spec.bgSelector ? document.querySelector(spec.bgSelector) : target;
+      const bgs = resolveBackgroundCandidates(bgNode);
+      const ratios = bgs.map((bg) => {
+        const effectiveFg = fg.a < 1 ? composite(fg, bg) : fg;
+        return Math.round(ratio(effectiveFg, bg) * 100) / 100;
+      });
+      return {
+        name: spec.name,
+        fg: fgStyle.color,
+        minRatio: Math.min(...ratios),
+        ratios
+      };
+    });
+  }, specs);
 }
 
 function readAllLocaleMessages() {
