@@ -187,8 +187,17 @@
     return `${STUDY_CACHE_PREFIX}${shared.simpleHash(payload)}`;
   }
 
+  // 推理模型可能把 <think> 思考过程写进正文流，解析协议标记前统一剥离（含流式未闭合块和模板预填的残余 </think>）。
+  function stripThinkingBlocks(text) {
+    return String(text || "")
+      .replace(/<(think|thinking)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi, "")
+      .replace(/^[\s\S]*?<\/(?:think|thinking)>/i, "")
+      .replace(/<(think|thinking)(?:\s[^>]*)?>[\s\S]*$/gi, "");
+  }
+
   function parseStudyOutput(text, complete = true) {
-    const lines = String(text || "").split(/\r?\n/);
+    const cleaned = stripThinkingBlocks(text);
+    const lines = cleaned.split(/\r?\n/);
     // 流式时最后一行可能是写到一半的分段标记，先不展示，避免闪出 “@@VOC”。
     if (!complete && lines.length && lines[lines.length - 1].trim().startsWith("@")) lines.pop();
     const buckets = {};
@@ -224,24 +233,16 @@
       && paragraphs.every((block, index) => block.n === translations[index].n);
   }
 
-  // 正文和译文共用：空行分块，"## " 是小标题，"¶n" 是段号。段号缺失时按顺序补，保证两边能对齐。
+  // 正文和译文共用：空行、行首 "## " 小标题或行首 "¶n" 段号均切块；段号缺失时按顺序补，保证两边能对齐。
   function parseArticleBlocks(md) {
     const blocks = [];
     let lastNumber = 0;
-    for (const chunk of String(md || "").split(/\n\s*\n/)) {
-      const body = [];
-      for (const rawLine of chunk.split("\n")) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        const heading = line.match(/^#{1,6}\s+(.+)$/);
-        if (heading && body.length === 0) {
-          blocks.push({ type: "heading", text: stripInlineMarkers(heading[1]) });
-          continue;
-        }
-        body.push(line);
-      }
-      if (!body.length) continue;
+    let body = [];
+
+    const flushBody = () => {
+      if (!body.length) return;
       let text = body.join(" ");
+      body = [];
       const numbered = text.match(/^¶\s*(\d+)[.:：]?\s*/);
       let number = lastNumber + 1;
       if (numbered) {
@@ -251,7 +252,27 @@
       lastNumber = number;
       text = stripInlineMarkers(text);
       if (text) blocks.push({ type: "paragraph", n: number, text });
+    };
+
+    for (const rawLine of String(md || "").split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) {
+        flushBody();
+        continue;
+      }
+      const heading = line.match(/^#{1,6}\s+(.+)$/);
+      if (heading) {
+        flushBody();
+        const headingText = stripInlineMarkers(heading[1]);
+        if (headingText) blocks.push({ type: "heading", text: headingText });
+        continue;
+      }
+      if (/^¶\s*\d+/.test(line) && body.length > 0) {
+        flushBody();
+      }
+      body.push(line);
     }
+    flushBody();
     return blocks;
   }
 
@@ -292,22 +313,35 @@
         term = termMatch[1].trim();
         rest = rest.slice(termMatch[0].length);
       }
-      const glossMatch = rest.match(/^[[【]([^\]】]{1,40})[\]】]\s*/);
-      if (glossMatch) {
-        gloss = glossMatch[1].trim();
-        rest = rest.slice(glossMatch[0].length);
+      // 模型偶尔会调换 [短义]、(原形)、/音标/ 的顺序，按头部循环解析至多三项。
+      for (let i = 0; i < 3; i += 1) {
+        if (!gloss) {
+          const glossMatch = rest.match(/^[[【]([^\]】]{1,40})[\]】]\s*/);
+          if (glossMatch) {
+            gloss = glossMatch[1].trim();
+            rest = rest.slice(glossMatch[0].length);
+            continue;
+          }
+        }
+        if (!base) {
+          const baseMatch = rest.match(/^[(（]([^)）]{1,60})[)）]\s*/);
+          if (baseMatch) {
+            base = baseMatch[1].trim();
+            rest = rest.slice(baseMatch[0].length);
+            continue;
+          }
+        }
+        if (!ipa) {
+          const ipaMatch = rest.match(/^\/([^/\n]{1,80})\/\s*/);
+          if (ipaMatch) {
+            ipa = ipaMatch[1].trim();
+            rest = rest.slice(ipaMatch[0].length);
+            continue;
+          }
+        }
+        break;
       }
-      const baseMatch = rest.match(/^[(（]([^)）]{1,60})[)）]\s*/);
-      if (baseMatch) {
-        base = baseMatch[1].trim();
-        rest = rest.slice(baseMatch[0].length);
-      }
-      const ipaMatch = rest.match(/^\/([^/]{1,80})\/\s*/);
-      if (ipaMatch) {
-        ipa = ipaMatch[1].trim();
-        rest = rest.slice(ipaMatch[0].length);
-      }
-      const [meaning, ...note] = rest.split(/\s+—\s+/);
+      const [meaning, ...note] = rest.split(/\s*(?:——|—|--)\s*|\s+[–-]\s+/);
       if (!term) term = meaning.split(/\s+/)[0] || "";
       return {
         term,
@@ -394,21 +428,45 @@
     return new RegExp(wrapWordBoundary(folded, body), "gi");
   }
 
-  // 词汇表常写原形（barricade / fall apart / mar），正文是屈折形式（barricades / falling apart / marred）：
-  // 词干去掉结尾的 e、y 后允许最多 4 个字母的词尾，三字母词允许双写辅音，两字母词要求一致。
+  // 退化成单动词/虚词时容易误标普通词并拉偏后续游标，跳过这类高频停用词。
+  const STOPWORD_HEADS = new Set([
+    "a", "an", "the", "be", "am", "is", "are", "was", "were", "been", "being",
+    "have", "has", "had", "do", "does", "did", "make", "take", "get", "give",
+    "put", "go", "come", "keep", "let", "set", "run", "hold", "bring", "turn",
+    "look", "see", "say", "tell", "ask", "use", "find", "work", "call", "try",
+    "feel", "become", "leave", "mean", "play", "move", "live", "pay", "hear",
+    "show", "in", "on", "at", "to", "for", "of", "with", "by", "from", "as",
+    "up", "out", "off", "over", "under", "into", "about", "not", "no", "it",
+    "this", "that", "one", "all", "more", "most", "so", "such", "too", "very"
+  ]);
+
+  // 词汇表常写原形（barricade / fall apart / mar / level），正文是屈折形式（barricades / falling apart / marred / levelled）：
+  // 仅允许英文标准屈折后缀白名单，避免 cite->city、rate->ratio、case->cash、bare->bar 等假阳性。
+  function createFuzzyWordPattern(word) {
+    if (word.length <= 2 || word.includes("'")) return escapeRegExp(word);
+    if (/ie$/i.test(word)) {
+      return `${escapeRegExp(word.slice(0, -2))}(?:ie(?:s|d|'s)?|ying)`;
+    }
+    if (/[^aeiou]y$/i.test(word)) {
+      return `${escapeRegExp(word.slice(0, -1))}(?:y(?:s|ing|'s)?|ies|ied|ier|iest)`;
+    }
+    if (/e$/i.test(word)) {
+      return `${escapeRegExp(word.slice(0, -1))}(?:e(?:s|d|r|st|ing|'s)?|ing)`;
+    }
+    if (/ic$/i.test(word)) {
+      return `${escapeRegExp(word)}(?:s|k(?:ed|ing)|'s)?`;
+    }
+    if (/[aeiou][bcdfgjklmnpqrstvz]$/i.test(word)) {
+      const last = escapeRegExp(word[word.length - 1]);
+      return `${escapeRegExp(word)}(?:s|es|ed|ing|er|est|'s|${last}(?:ed|ing|er|est))?`;
+    }
+    return `${escapeRegExp(word)}(?:s|es|ed|ing|er|est|'s)?`;
+  }
+
   function createFuzzyPattern(phrase) {
     const words = foldQuotes(phrase).trim().split(/[\s-]+/).filter(Boolean);
     if (!words.length || words.some((word) => !/^[A-Za-z']+$/.test(word))) return null;
-    const body = words.map((word) => {
-      if (word.length <= 2) return escapeRegExp(word);
-      if (word.length === 3) {
-        const last = escapeRegExp(word[2]);
-        return `${escapeRegExp(word)}(?:s|es|ed|ing|${last}ed|${last}ing)?`;
-      }
-      if (/y$/i.test(word)) return `${escapeRegExp(word.slice(0, -1))}(?:y|i)[\\w']{0,4}`;
-      const stem = /e$/i.test(word) ? word.slice(0, -1) : word;
-      return `${escapeRegExp(stem)}[\\w']{0,4}`;
-    }).join("[\\s-]+");
+    const body = words.map(createFuzzyWordPattern).join("[\\s-]+");
     return new RegExp(`\\b${body}\\b`, "gi");
   }
 
@@ -426,14 +484,25 @@
     return null;
   }
 
-  // 搭配常写成不连续的形式（prevent ... from / level the blame at sb），整体找不到时退回到省略号或占位词之前的部分。
-  function getSearchTerms(item) {
-    const terms = [item.term, item.base].filter(Boolean);
-    for (const term of terms.slice()) {
-      const head = term.split(/\s*(?:\.{3}|\u2026)\s*|\s+(?:sb|sth|someone|something|one's)\b/i)[0].trim();
-      if (head && head !== term && !terms.includes(head)) terms.push(head);
+  // 搭配常写成不连续的形式（prevent ... from / level the blame at sb），完整词条精确与模糊匹配都失败后，
+  // 才退回到省略号或占位词之前的部分，并跳过退化为高频单停用词/轻动词的情况。
+  function getSearchTermGroups(item) {
+    const primary = [];
+    for (const candidate of [item.term, item.base]) {
+      const value = String(candidate || "").trim();
+      if (value && !primary.includes(value)) primary.push(value);
     }
-    return terms;
+    const fallback = [];
+    for (const term of primary) {
+      const head = term.split(/\s*(?:\.{3}|\u2026)\s*|\s+(?:sb|sth|someone|something|one's)\b/i)[0].trim();
+      if (!head || head === term || primary.includes(head) || fallback.includes(head)) continue;
+      const headWords = foldQuotes(head).split(/[\s-]+/).filter(Boolean);
+      if (headWords.length === 1 && (headWords[0].length <= 2 || STOPWORD_HEADS.has(headWords[0].toLowerCase()))) {
+        continue;
+      }
+      fallback.push(head);
+    }
+    return { primary, fallback };
   }
 
   // 按“词汇表顺序 = 出现顺序”从上一个词的位置往后找，找不到再从头找；关键句只要求逐字出现。
@@ -462,8 +531,13 @@
 
     let cursor = { paragraph: 0, offset: 0 };
     (vocabItems || []).forEach((item, index) => {
-      const terms = getSearchTerms(item);
-      const patterns = terms.map(createExactPattern).concat(terms.map(createFuzzyPattern));
+      const { primary, fallback } = getSearchTermGroups(item);
+      const patterns = [
+        ...primary.map(createExactPattern),
+        ...primary.map(createFuzzyPattern),
+        ...fallback.map(createExactPattern),
+        ...fallback.map(createFuzzyPattern)
+      ];
       // 先找当前段剩余部分和后面各段，最后才绕回开头，含当前段已经走过的部分。
       const order = [[cursor.paragraph, cursor.offset]];
       for (let p = cursor.paragraph + 1; p < texts.length; p += 1) order.push([p, 0]);
@@ -486,26 +560,80 @@
     return ranges;
   }
 
-  // 低温度生成偶尔陷入“冲突；冲突；冲突；…”式复读，会一直写到 max_tokens；检测到就中止。
-  const REPETITION_PATTERN = /([\s\S]{1,40}?)\1{9,}$/;
+  // 低温度生成偶尔陷入短词或整句/整条词条复读，会一直写到 max_tokens；检测到就中止并剥离全部尾部复读。
+  const REPETITION_WINDOW_CHARS = 1600;
+  const REPETITION_MAX_UNIT_CHARS = 120;
+  const REPETITION_MIN_CHARS = 120;
+  const REPETITION_MIN_REPEATS = 4;
+  const CLEAN_UNIT_END_PATTERN = /[\s.!?。！？；;,，]$/;
 
   function findRepetitionLoop(text) {
     const value = String(text || "");
-    const tail = value.slice(-400);
-    const match = tail.match(REPETITION_PATTERN);
-    if (!match || match[0].length < 120) return null;
-    return { start: value.length - match[0].length, unit: match[1] };
+    if (value.length < REPETITION_MIN_CHARS) return null;
+    const windowStart = Math.max(0, value.length - REPETITION_WINDOW_CHARS);
+    const tailLen = value.length - windowStart;
+    const maxUnit = Math.min(REPETITION_MAX_UNIT_CHARS, Math.floor(tailLen / REPETITION_MIN_REPEATS));
+    const end = value.length;
+
+    // 优先检测尾部完整单元重复，按整单元步进回溯至全文真正起点；
+    // 若流式截断导致命中了旋转单元（末尾是半截词条），回退到周期起点以还原完整单元并清掉尾部半截残余。
+    for (let unitLen = 1; unitLen <= maxUnit; unitLen += 1) {
+      if (value.charCodeAt(end - 1) !== value.charCodeAt(end - 1 - unitLen)) continue;
+      const unit = value.slice(end - unitLen, end);
+      let pos = end - unitLen;
+      let repeats = 1;
+      while (pos >= unitLen && value.slice(pos - unitLen, pos) === unit) {
+        pos -= unitLen;
+        repeats += 1;
+      }
+      if (repeats >= REPETITION_MIN_REPEATS && repeats * unitLen >= REPETITION_MIN_CHARS) {
+        let backStart = pos;
+        while (backStart > 0 && value.charCodeAt(backStart - 1) === value.charCodeAt(backStart - 1 + unitLen)) {
+          backStart -= 1;
+        }
+        const backLen = pos - backStart;
+        if (backLen > 0) {
+          const shiftedUnit = value.slice(backStart, backStart + unitLen);
+          if (!CLEAN_UNIT_END_PATTERN.test(unit) && (CLEAN_UNIT_END_PATTERN.test(shiftedUnit) || backLen >= 2)) {
+            return { start: backStart, unit: shiftedUnit };
+          }
+        }
+        return { start: pos, unit };
+      }
+    }
+
+    // 流式在半句处中止且不足 4 个旋转整周期时，退回周期后缀检测覆盖整句/词条复读。
+    for (let unitLen = 2; unitLen <= maxUnit; unitLen += 1) {
+      if (value.charCodeAt(end - 1) !== value.charCodeAt(end - 1 - unitLen)) continue;
+      let i = end - 1;
+      while (i >= unitLen && value.charCodeAt(i) === value.charCodeAt(i - unitLen)) {
+        i -= 1;
+      }
+      const start = i + 1 - unitLen;
+      const span = end - start;
+      if (span >= REPETITION_MIN_CHARS && Math.floor(span / unitLen) >= REPETITION_MIN_REPEATS) {
+        return { start, unit: value.slice(start, start + unitLen) };
+      }
+    }
+
+    return null;
   }
 
   function hasRepetitionLoop(text) {
     return Boolean(findRepetitionLoop(text));
   }
 
-  // 去掉复读部分，只保留一次，已生成的正常内容照常展示。
+  // 循环去掉尾部复读，只保留一次，避免超长复读裁剪后仍有残余；已生成的正常内容照常展示。
   function trimRepetitionLoop(text) {
-    const loop = findRepetitionLoop(text);
-    if (!loop) return String(text || "");
-    return `${String(text).slice(0, loop.start)}${loop.unit}`.trimEnd();
+    let current = String(text || "");
+    for (let guard = 0; guard < 16; guard += 1) {
+      const loop = findRepetitionLoop(current);
+      if (!loop) break;
+      const next = `${current.slice(0, loop.start)}${loop.unit}`.trimEnd();
+      if (next.length >= current.length) break;
+      current = next;
+    }
+    return current;
   }
 
   function countEnglishWords(text) {
