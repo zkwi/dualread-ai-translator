@@ -39,12 +39,18 @@
     mutationScanTimer: null,
     pendingScanRoots: new Set(),
     viewportScanTimer: null,
+    deferredScanTimer: null,
     deferredScanRafId1: null,
     deferredScanRafId2: null,
     streamRenderRafId: null,
     viewportSampleCache: null,
     lastMouseY: null,
     lastViewportSnapshot: null,
+    lastFullScanScrollY: null,
+    lastFullScanScrollX: null,
+    pendingViewportFullScan: false,
+    handleScroll: null,
+    handleResize: null,
     handleScrollOrResize: null,
     handleMouseMove: null,
     handlePopState: null,
@@ -374,8 +380,15 @@
     if (placement === "inside") {
       if (insertionTarget !== element) {
         if (insertionTarget.nextElementSibling !== node) insertionTarget.insertAdjacentElement("afterend", node);
-      } else if (node.parentElement !== element) {
-        element.appendChild(node);
+      } else {
+        const firstSublist = findFirstDirectSublist(element);
+        if (firstSublist) {
+          if (node.parentElement !== element || node.nextElementSibling !== firstSublist) {
+            element.insertBefore(node, firstSublist);
+          }
+        } else if (node.parentElement !== element) {
+          element.appendChild(node);
+        }
       }
     } else if (insertionTarget.nextElementSibling !== node) {
       insertionTarget.insertAdjacentElement("afterend", node);
@@ -638,6 +651,9 @@
     state.budget = createEmptyBudget();
     state.viewportSampleCache = null;
     state.lastViewportSnapshot = null;
+    state.lastFullScanScrollY = null;
+    state.lastFullScanScrollX = null;
+    state.pendingViewportFullScan = false;
     invalidateCleanTextCache();
     pruneTranslationRecords();
 
@@ -650,7 +666,7 @@
     if (state.settings) {
       refreshPageLanguageContext(state.settings);
     }
-    scheduleViewportScan();
+    scheduleViewportScan(document, { allowFullScan: true, cancelDeferred: true });
     return true;
   }
 
@@ -776,7 +792,7 @@
       invalidateCleanTextCache();
       const pageLanguageContext = refreshPageLanguageContext(state.settings);
       if (!pageLanguageContext.isTargetLanguagePage) {
-        scheduleViewportScan();
+        scheduleViewportScan(document, { allowFullScan: true, cancelDeferred: true });
       }
     }
 
@@ -885,6 +901,10 @@
       if (state.deferredScanRafId1 !== null) window.cancelAnimationFrame(state.deferredScanRafId1);
       if (state.deferredScanRafId2 !== null) window.cancelAnimationFrame(state.deferredScanRafId2);
     }
+    if (state.deferredScanTimer !== null) {
+      clearTimeout(state.deferredScanTimer);
+      state.deferredScanTimer = null;
+    }
     state.deferredScanRafId1 = null;
     state.deferredScanRafId2 = null;
   }
@@ -923,6 +943,9 @@
     state.pendingScanRoots.clear();
     budgetDeferredElements.clear();
     state.lastViewportSnapshot = null;
+    state.lastFullScanScrollY = null;
+    state.lastFullScanScrollX = null;
+    state.pendingViewportFullScan = false;
     state.viewportSampleCache = null;
     clearPendingLoadingPlaceholders();
     stopViewportTracking();
@@ -937,15 +960,35 @@
 
     translationRecordsByKey.forEach((record) => {
       unlinkSourceFromTranslation(record.accessibilitySource || record.sourceElement, record.translationNode);
+      if (record.sourceElement) {
+        translationRecordByElement.delete(record.sourceElement);
+        translationNodesByElement.delete(record.sourceElement);
+      }
+      if (record.accessibilitySource && record.accessibilitySource !== record.sourceElement) {
+        translationRecordByElement.delete(record.accessibilitySource);
+        translationNodesByElement.delete(record.accessibilitySource);
+      }
+      record.state = "cancelled";
+      record.requestId = null;
+      record.translationNode = null;
+    });
+    document.querySelectorAll("[data-llm-translator-id]").forEach((node) => {
+      const record = translationRecordByElement.get(node);
+      if (record) {
+        unlinkSourceFromTranslation(record.accessibilitySource || node, record.translationNode);
+        record.state = "cancelled";
+        record.requestId = null;
+        record.translationNode = null;
+      }
+      translationRecordByElement.delete(node);
+      translationNodesByElement.delete(node);
+      delete node.dataset.llmTranslatorId;
+      delete node.dataset.llmTranslatorStatus;
+      delete node.dataset.llmTranslatorPlacement;
     });
     document.querySelectorAll(".llm-bilingual-translation").forEach((node) => node.remove());
     document.querySelectorAll("[data-llm-translator-layout]").forEach((node) => {
       delete node.dataset.llmTranslatorLayout;
-    });
-    document.querySelectorAll("[data-llm-translator-id]").forEach((node) => {
-      delete node.dataset.llmTranslatorId;
-      delete node.dataset.llmTranslatorStatus;
-      delete node.dataset.llmTranslatorPlacement;
     });
     translationRecordsByKey.clear();
   }
@@ -1026,10 +1069,85 @@
     return dedupeNestedCandidates(sorted).slice(0, maxResults);
   }
 
+  function findFirstDirectSublist(element) {
+    if (!element || element.tagName !== "LI" || !element.children) return null;
+    for (const child of element.children) {
+      if (child.tagName === "UL" || child.tagName === "OL") {
+        return child;
+      }
+    }
+    return null;
+  }
+
+  function isInsideNestedSublistOf(descendant, ancestor) {
+    if (!descendant || !ancestor || ancestor.tagName !== "LI" || descendant === ancestor) return false;
+    if (!ancestor.contains(descendant)) return false;
+    let current = descendant.parentElement;
+    while (current && current !== ancestor) {
+      if (current.tagName === "UL" || current.tagName === "OL") {
+        return true;
+      }
+      current = current.parentElement;
+    }
+    return false;
+  }
+
+  function hasBlockingTranslatedAncestor(element) {
+    let ancestor = element?.parentElement?.closest?.("[data-llm-translator-status]");
+    while (ancestor) {
+      if (!isInsideNestedSublistOf(element, ancestor)) return true;
+      ancestor = ancestor.parentElement?.closest?.("[data-llm-translator-status]");
+    }
+    return false;
+  }
+
+  function hasBlockingTranslatedDescendant(element) {
+    if (!element?.querySelector) return false;
+    if (element.tagName !== "LI") return !!element.querySelector("[data-llm-translator-status]");
+    const descendants = element.querySelectorAll("[data-llm-translator-status]");
+    for (const descendant of descendants) {
+      if (!isInsideNestedSublistOf(descendant, element)) return true;
+    }
+    return false;
+  }
+
+  function hasOwnTranslationDescendant(element) {
+    if (!element?.querySelector) return false;
+    if (element.tagName !== "LI") return !!element.querySelector(".llm-bilingual-translation");
+    const nodes = element.querySelectorAll(".llm-bilingual-translation");
+    for (const node of nodes) {
+      if (!isInsideNestedSublistOf(node, element)) return true;
+    }
+    return false;
+  }
+
+  function isTranslatableSemanticChild(child, costSettings) {
+    if (!child || child.closest?.(".llm-bilingual-translation")) return false;
+    if (hasBlockedAncestor(child)) return false;
+    if (child.hidden || child.getAttribute("aria-hidden") === "true") return false;
+    if (!isElementInActiveContentScope(child)) return false;
+    if (isBlockedInteractiveComposer(child)) return false;
+    if (!isElementVisible(child)) return false;
+    const childText = getCleanText(child);
+    if (childText.length < getMinimumCandidateTextLength(child)) return false;
+    if (isSiteMetadataCandidate(child, childText)) return false;
+    if (isShortLowInformationLinkCandidate(child, childText)) return false;
+    if (shouldSkipCandidateByContent(childText, child)) return false;
+    if (shouldSkipShortBrandLabel(childText, child)) return false;
+    if (shouldSkipCandidateByLanguage(childText)) return false;
+    if (!hasCandidateLanguageSignal(childText)) return false;
+    if (isDenseTableOrGridCandidate(child, childText)) return false;
+    return true;
+  }
+
   function dedupeNestedCandidates(elements) {
     if (!Array.isArray(elements) || elements.length <= 1) return elements || [];
     const unique = Array.from(new Set(elements));
-    return unique.filter((candidate) => !unique.some((other) => other !== candidate && candidate.contains(other)));
+    return unique.filter((candidate) => !unique.some((other) => (
+      other !== candidate
+      && candidate.contains(other)
+      && !isInsideNestedSublistOf(other, candidate)
+    )));
   }
 
   function hasReadableSemanticChildBlock(element, costSettings = LLMTranslatorShared.normalizeCostSettings(state.settings)) {
@@ -1040,11 +1158,8 @@
     let found = false;
     const children = element.querySelectorAll(SEMANTIC_CHILD_BLOCK_SELECTOR);
     for (const child of children) {
-      if (child.closest?.(".llm-bilingual-translation")) continue;
-      if (hasBlockedAncestor(child)) continue;
-      if (!isElementVisible(child)) continue;
-      const childText = getCleanText(child);
-      if (childText.length >= getMinimumCandidateTextLength(child) && hasCandidateLanguageSignal(childText)) {
+      if (element.tagName === "LI" && isInsideNestedSublistOf(child, element)) continue;
+      if (isTranslatableSemanticChild(child, costSettings)) {
         found = true;
         break;
       }
@@ -1128,30 +1243,67 @@
     return scanRoot.contains(scope) ? scope : null;
   }
 
+  function findSelectorScanStartIndex(elements, scanRoot, selector, maxInspected) {
+    if (elements.length <= maxInspected || typeof document.elementsFromPoint !== "function") {
+      return 0;
+    }
+    const sampled = getViewportSampleElements(scanRoot);
+    if (sampled.length === 0) return 0;
+
+    const anchorCandidates = new Set();
+    for (const element of sampled) {
+      const candidate = element.matches?.(selector) ? element : element.closest?.(selector);
+      if (!candidate || hasBlockedAncestor(candidate)) continue;
+      if (scanRoot === candidate || scanRoot.contains(candidate)) {
+        anchorCandidates.add(candidate);
+      }
+    }
+    if (anchorCandidates.size === 0) return 0;
+
+    for (let index = 0; index < elements.length; index += 1) {
+      if (anchorCandidates.has(elements[index])) {
+        return Math.max(0, index - Math.floor(maxInspected / 4));
+      }
+    }
+    return 0;
+  }
+
   function collectSelectorViewportCandidateElements(scanRoot, costSettings, maxResults) {
     const candidates = new Map();
     const seenTexts = new Set();
     const selector = getViewportReadableBlockSelector();
     const matched = scanRoot.querySelectorAll?.(selector) || [];
-    const elements = scanRoot.matches?.(selector) ? [scanRoot, ...matched] : matched;
+    const elements = scanRoot.matches?.(selector) ? [scanRoot, ...matched] : Array.from(matched);
     let inspected = 0;
+    let visited = 0;
     const maxInspected = Math.max(200, maxResults * 30);
+    const maxVisited = Math.max(4000, maxInspected * 10);
+    const startIndex = findSelectorScanStartIndex(elements, scanRoot, selector, maxInspected);
 
-    for (const element of elements) {
-      if (inspected >= maxInspected) break;
-      if (element.dataset.llmTranslatorStatus) continue;
+    const inspectIndex = (index) => {
+      visited += 1;
+      const element = elements[index];
+      if (!element || element.dataset.llmTranslatorStatus) return;
+      if (hasBlockedAncestor(element)) return;
       inspected += 1;
-      if (!isElementNearActiveViewport(element)) continue;
+      if (!isElementNearActiveViewport(element)) return;
 
       const block = findImmediateReadableBlock(element, costSettings);
-      if (!block || candidates.has(block) || !isElementNearActiveViewport(block)) continue;
+      if (!block || candidates.has(block) || !isElementNearActiveViewport(block)) return;
 
       const text = getTranslationText(block, costSettings);
       const textKey = text.toLowerCase();
-      if (seenTexts.has(textKey) || !isCandidateElement(block, costSettings, text)) continue;
+      if (seenTexts.has(textKey) || !isCandidateElement(block, costSettings, text)) return;
 
       seenTexts.add(textKey);
       candidates.set(block, text);
+    };
+
+    for (let index = startIndex; index < elements.length && inspected < maxInspected && visited < maxVisited; index += 1) {
+      inspectIndex(index);
+    }
+    for (let index = 0; index < startIndex && inspected < maxInspected && visited < maxVisited; index += 1) {
+      inspectIndex(index);
     }
 
     return formatCandidateEntries(candidates, maxResults);
@@ -1204,11 +1356,15 @@
     const matched = scanRoot.querySelectorAll?.(selector) || [];
     const elements = scanRoot.matches?.(selector) ? [scanRoot, ...matched] : matched;
     let inspected = 0;
+    let visited = 0;
     const maxInspected = Math.max(40, maxResults * 30);
+    const maxVisited = Math.max(2000, maxInspected * 10);
 
     for (const element of elements) {
-      if (inspected >= maxInspected) break;
+      if (inspected >= maxInspected || visited >= maxVisited) break;
+      visited += 1;
       if (element.dataset.llmTranslatorStatus) continue;
+      if (hasBlockedAncestor(element)) continue;
       inspected += 1;
       if (!isElementInActiveViewport(element)) continue;
       addImmediateViewportCandidate(element, candidates, seenTexts, costSettings);
@@ -1386,6 +1542,7 @@
     if (existingState.flushTimer) clearTimeout(existingState.flushTimer);
     if (existingState.mutationScanTimer) clearTimeout(existingState.mutationScanTimer);
     if (existingState.viewportScanTimer) clearTimeout(existingState.viewportScanTimer);
+    if (existingState.deferredScanTimer) clearTimeout(existingState.deferredScanTimer);
     if (typeof window.cancelAnimationFrame === "function") {
       if (existingState.deferredScanRafId1 !== null && existingState.deferredScanRafId1 !== undefined) {
         window.cancelAnimationFrame(existingState.deferredScanRafId1);
@@ -1396,6 +1553,12 @@
       if (existingState.streamRenderRafId !== null && existingState.streamRenderRafId !== undefined) {
         window.cancelAnimationFrame(existingState.streamRenderRafId);
       }
+    }
+    if (existingState.handleScroll) {
+      window.removeEventListener("scroll", existingState.handleScroll);
+    }
+    if (existingState.handleResize) {
+      window.removeEventListener("resize", existingState.handleResize);
     }
     if (existingState.handleScrollOrResize) {
       window.removeEventListener("scroll", existingState.handleScrollOrResize);
@@ -1473,7 +1636,7 @@
     if (!isElementInActiveContentScope(node.parentElement)) return false;
     if (isBlockedInteractiveComposer(node.parentElement)) return false;
     if (node.parentElement.closest(".llm-bilingual-translation")) return false;
-    if (node.parentElement.closest("[data-llm-translator-status]")) return false;
+    if (node.parentElement.dataset?.llmTranslatorStatus || hasBlockingTranslatedAncestor(node.parentElement)) return false;
     if (!isElementVisible(node.parentElement)) return false;
 
     return true;
@@ -1612,6 +1775,13 @@
     if (!scope?.querySelector) return null;
 
     const hash = LLMTranslatorShared.simpleHash(text);
+    if (scope === element && element.tagName === "LI") {
+      const matches = scope.querySelectorAll(`.llm-bilingual-translation.is-done[data-llm-source-hash="${hash}"]`);
+      for (const match of matches) {
+        if (!isInsideNestedSublistOf(match, element)) return match;
+      }
+      return null;
+    }
     return scope.querySelector(`.llm-bilingual-translation.is-done[data-llm-source-hash="${hash}"]`);
   }
 
@@ -1624,14 +1794,14 @@
 
   function isCandidateElement(element, costSettings = LLMTranslatorShared.normalizeCostSettings(state.settings), knownText = null) {
     if (element.dataset.llmTranslatorStatus) return false;
-    if (element.parentElement?.closest?.("[data-llm-translator-status]")) return false;
-    if (element.querySelector?.("[data-llm-translator-status]")) return false;
+    if (hasBlockingTranslatedAncestor(element)) return false;
+    if (hasBlockingTranslatedDescendant(element)) return false;
     if (hasBlockedAncestor(element)) return false;
     if (!isElementInActiveContentScope(element)) return false;
     if (isBlockedInteractiveComposer(element)) return false;
     if (element.hidden || element.getAttribute("aria-hidden") === "true") return false;
     if (element.closest(".llm-bilingual-translation")) return false;
-    if (element.querySelector(".llm-bilingual-translation")) return false;
+    if (hasOwnTranslationDescendant(element)) return false;
     if (hasReadableSemanticChildBlock(element, costSettings)) return false;
     if (isOversizedRedditTextBody(element, costSettings) && !isClippedTranslationSource(element)) return false;
 
@@ -1854,10 +2024,58 @@
     return !mainContent || !mainContent.contains(softBlocked);
   }
 
+  function isCompactSingleLineOrOverlayTableCell(cell) {
+    if (!cell) return false;
+    const cellStyle = window.getComputedStyle(cell);
+    const cellClipsHorizontal = [cellStyle.overflow, cellStyle.overflowX]
+      .some((value) => value === "hidden" || value === "clip");
+    if ((cellStyle.whiteSpace === "nowrap" || cellStyle.textOverflow === "ellipsis") && cellClipsHorizontal) {
+      return true;
+    }
+    const cellClipsVertical = [cellStyle.overflow, cellStyle.overflowY]
+      .some((value) => value === "hidden" || value === "clip");
+    if (cellClipsVertical && cell.clientHeight > 0 && cell.clientHeight <= 36
+      && (cellStyle.maxHeight !== "none" || (cellStyle.webkitLineClamp && cellStyle.webkitLineClamp !== "none"))) {
+      return true;
+    }
+
+    const hasDirectText = Array.from(cell.childNodes || []).some((node) => (
+      node.nodeType === Node.TEXT_NODE && normalizeText(node.textContent || "").length > 0
+    ));
+    const visibleChildren = Array.from(cell.children || []).filter((child) => (
+      !child.classList?.contains("llm-bilingual-translation") && isElementVisibleForTextExtraction(child)
+    ));
+    if (visibleChildren.length === 0) return false;
+
+    let hasInFlowChild = false;
+    let hasCompactSingleLineChild = false;
+    for (const child of visibleChildren) {
+      const style = window.getComputedStyle(child);
+      const outOfFlow = style.position === "absolute" || style.position === "fixed";
+      if (!outOfFlow) hasInFlowChild = true;
+      const clipsHorizontal = [style.overflow, style.overflowX]
+        .some((value) => value === "hidden" || value === "clip");
+      if ((style.whiteSpace === "nowrap" || style.textOverflow === "ellipsis") && clipsHorizontal) {
+        hasCompactSingleLineChild = true;
+      }
+      const clipsVertical = [style.overflow, style.overflowY]
+        .some((value) => value === "hidden" || value === "clip");
+      if (clipsVertical && child.clientHeight > 0 && child.clientHeight <= 36
+        && (style.maxHeight !== "none" || (style.webkitLineClamp && style.webkitLineClamp !== "none"))) {
+        hasCompactSingleLineChild = true;
+      }
+    }
+
+    if (!hasDirectText && !hasInFlowChild) return true;
+    if (!hasDirectText && hasCompactSingleLineChild && visibleChildren.length === 1) return true;
+    return false;
+  }
+
   function isExplanatoryTableCell(cell, cleanText) {
     if (!cell || !cleanText || cleanText.length < 36) return false;
     const row = cell.closest?.("tr,[role=\"row\"]");
     if (row?.querySelector?.("time,relative-time")) return false;
+    if (isCompactSingleLineOrOverlayTableCell(cell)) return false;
 
     const links = cell.querySelectorAll?.("a[href]") || [];
     if (links.length > 0) {
@@ -2158,6 +2376,38 @@
     }
   }
 
+  function getScrollPosition() {
+    return {
+      x: window.scrollX
+        || document.documentElement.scrollLeft
+        || document.body?.scrollLeft
+        || 0,
+      y: window.scrollY
+        || document.documentElement.scrollTop
+        || document.body?.scrollTop
+        || 0
+    };
+  }
+
+  function recordFullScanScrollPosition() {
+    const position = getScrollPosition();
+    state.lastFullScanScrollX = position.x;
+    state.lastFullScanScrollY = position.y;
+  }
+
+  function hasSignificantScrollDisplacement() {
+    if (state.lastFullScanScrollY === null || state.lastFullScanScrollX === null) {
+      return true;
+    }
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 800;
+    const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 1000;
+    const position = getScrollPosition();
+    const minDeltaY = Math.max(160, Math.round(viewportHeight * 0.25));
+    const minDeltaX = Math.max(160, Math.round(viewportWidth * 0.25));
+    return Math.abs(position.y - state.lastFullScanScrollY) >= minDeltaY
+      || Math.abs(position.x - state.lastFullScanScrollX) >= minDeltaX;
+  }
+
   function scanViewport(root = document, options = {}) {
     const startedAt = performance.now();
     checkRouteChange();
@@ -2170,6 +2420,9 @@
         maxResults: options.maxResults,
         allowSelectorFallbackWhenSampled: options.allowSelectorFallbackWhenSampled === true
       });
+    if (options.allowSelectorFallbackWhenSampled || options.deferFullScan) {
+      recordFullScanScrollPosition();
+    }
     state.stats.scanned += elements.length;
     processCandidateElements(elements);
     if (options.deferFullScan) {
@@ -2200,31 +2453,55 @@
   }
 
   function startViewportTracking() {
-    if (state.handleScrollOrResize) return;
+    if (state.handleScroll || state.handleResize) return;
 
-    state.handleScrollOrResize = () => {
+    state.handleScroll = () => {
       invalidateLayoutCache();
-      scheduleViewportScan();
+      const significant = hasSignificantScrollDisplacement();
+      scheduleViewportScan(document, {
+        allowFullScan: significant,
+        cancelDeferred: significant
+      });
+    };
+    state.handleResize = () => {
+      invalidateLayoutCache();
+      scheduleViewportScan(document, {
+        allowFullScan: true,
+        cancelDeferred: true
+      });
     };
     state.handleMouseMove = (event) => {
       // 鼠标位置变化常意味着用户正在读新区域，用阈值触发可减少滚动依赖和无效扫描。
       const threshold = LLMTranslatorShared.getMouseMoveScanThresholdPx();
       if (state.lastMouseY === null || Math.abs(event.clientY - state.lastMouseY) >= threshold) {
         state.lastMouseY = event.clientY;
-        scheduleViewportScan();
+        scheduleViewportScan(document, {
+          allowFullScan: false,
+          cancelDeferred: false
+        });
       }
     };
     state.handlePopState = () => {
       handleRouteChange();
     };
 
-    window.addEventListener("scroll", state.handleScrollOrResize, { passive: true });
-    window.addEventListener("resize", state.handleScrollOrResize);
+    window.addEventListener("scroll", state.handleScroll, { passive: true });
+    window.addEventListener("resize", state.handleResize);
     window.addEventListener("mousemove", state.handleMouseMove, { passive: true });
     window.addEventListener("popstate", state.handlePopState);
   }
 
   function stopViewportTracking() {
+    if (state.handleScroll) {
+      window.removeEventListener("scroll", state.handleScroll);
+      state.handleScroll = null;
+    }
+
+    if (state.handleResize) {
+      window.removeEventListener("resize", state.handleResize);
+      state.handleResize = null;
+    }
+
     if (state.handleScrollOrResize) {
       window.removeEventListener("scroll", state.handleScrollOrResize);
       window.removeEventListener("resize", state.handleScrollOrResize);
@@ -2244,14 +2521,25 @@
     state.lastMouseY = null;
   }
 
-  function scheduleViewportScan(root = document) {
+  function scheduleViewportScan(root = document, options = {}) {
+    if (options.allowFullScan) {
+      state.pendingViewportFullScan = true;
+    }
+    if (options.cancelDeferred) {
+      cancelDeferredViewportScanRaf();
+    }
     clearTimeout(state.viewportScanTimer);
-    cancelDeferredViewportScanRaf();
     state.viewportScanTimer = setTimeout(() => {
       state.viewportScanTimer = null;
       if (!state.active) return;
-      // 常规滚动/鼠标触发不再追加 deferFullScan，保留长页采样命中后的防全扫优化。
-      scanViewport(root);
+      // 仅在有效滚动位移或窗口尺寸变更时追加有界 deferFullScan 补扫，微滚与悬停保持纯采样高性能。
+      const shouldDeferFullScan = state.pendingViewportFullScan || hasSignificantScrollDisplacement();
+      if (shouldDeferFullScan) {
+        state.pendingViewportFullScan = false;
+        scanViewport(root, { deferFullScan: true });
+      } else {
+        scanViewport(root);
+      }
     }, LLMTranslatorShared.getViewportScanDebounceMs());
   }
 
@@ -2262,9 +2550,8 @@
       state.deferredScanRafId1 = null;
       state.deferredScanRafId2 = null;
       if (!state.active || state.runId !== scheduledRunId) return;
-      clearTimeout(state.viewportScanTimer);
-      state.viewportScanTimer = setTimeout(() => {
-        state.viewportScanTimer = null;
+      state.deferredScanTimer = setTimeout(() => {
+        state.deferredScanTimer = null;
         if (!state.active || state.runId !== scheduledRunId) return;
         scanViewport(root, { maxResults, allowSelectorFallbackWhenSampled: true });
       }, 0);
@@ -2318,9 +2605,9 @@
       return { queue: isTarget, invalidateText: isTarget || !!findRecordedSourceForMutation(target) };
     }
 
-    // class / style 变更不无条件刷新全文缓存，仅当存在未翻译可读目标且可见性真正由隐转显时入队。
+    // class / style 变更不无条件刷新全文缓存，仅当存在未翻译可读目标且可见性真正由隐转显或首次可见时入队。
     if (!isDynamicAttributeScanTarget(target)) return { queue: false, invalidateText: false };
-    if (target.dataset?.llmTranslatorStatus || target.closest?.("[data-llm-translator-status]")) {
+    if (target.dataset?.llmTranslatorStatus || hasBlockingTranslatedAncestor(target)) {
       return { queue: false, invalidateText: false };
     }
 
@@ -2343,7 +2630,7 @@
     }
 
     previouslyVisibleAttributeTargets.add(target);
-    return { queue: true, invalidateText: false };
+    return { queue: true, invalidateText: true };
   }
 
   function startDynamicObserver() {
@@ -2491,10 +2778,20 @@
     "shreddit-post",
     "article",
     "[role=\"article\"]",
+    "[role=\"tabpanel\"]",
     "li",
     "blockquote",
     "section"
   ].join(",");
+
+  function hasUntranslatedReadableDescendant(element, readableSelector) {
+    const descendants = element.querySelectorAll?.(readableSelector);
+    if (!descendants || descendants.length === 0) return false;
+    for (const child of descendants) {
+      if (!child.dataset?.llmTranslatorStatus) return true;
+    }
+    return false;
+  }
 
   function isDynamicAttributeScanTarget(element) {
     if (element === document.body || element === document.documentElement) return false;
@@ -2504,7 +2801,7 @@
     if (element.matches?.(readableSelector) || element.closest(readableSelector)) return true;
 
     return element.matches?.(DYNAMIC_ATTRIBUTE_CONTAINER_SELECTOR)
-      && !!element.querySelector?.(readableSelector);
+      && hasUntranslatedReadableDescendant(element, readableSelector);
   }
 
   function getNormalizedDynamicScanRoot(element) {
@@ -3052,6 +3349,19 @@
     return restored;
   }
 
+  function adjustSplitIndexForKeepPlaceholder(fullText, splitIndex) {
+    if (!fullText || splitIndex <= 0 || splitIndex >= fullText.length) return splitIndex;
+    const openKeep = fullText.lastIndexOf("⟦", splitIndex - 1);
+    if (openKeep < 0) return splitIndex;
+    const match = fullText.slice(openKeep).match(/^⟦KEEP_\d+⟧/);
+    if (!match) return splitIndex;
+    const closeEnd = openKeep + match[0].length;
+    if (closeEnd > splitIndex && openKeep > 0) {
+      return openKeep;
+    }
+    return splitIndex;
+  }
+
   function splitTextIntoTranslationChunks(text, maxLength) {
     const value = String(text || "").trim();
     if (!value) return [];
@@ -3106,14 +3416,11 @@
         separator = "";
       }
 
-      // 避免在 ⟦KEEP_N⟧ 占位符中间切开。
-      const openKeep = slice.lastIndexOf("⟦KEEP_", splitIndex);
-      if (openKeep >= 0) {
-        const closeKeep = remaining.indexOf("⟧", openKeep);
-        if (closeKeep >= splitIndex && openKeep > 0) {
-          splitIndex = openKeep;
-          separator = " ";
-        }
+      // 避免在 ⟦KEEP_N⟧ 占位符前缀或内部切开（兼容中日文等无空格长段）。
+      const adjustedSplit = adjustSplitIndexForKeepPlaceholder(remaining, splitIndex);
+      if (adjustedSplit !== splitIndex) {
+        separator = /\s/.test(remaining[adjustedSplit - 1] || "") ? " " : "";
+        splitIndex = adjustedSplit;
       }
 
       const head = remaining.slice(0, splitIndex).trim();
@@ -3204,11 +3511,8 @@
     const clean = String(text || "").trim();
     if (clean.length <= maxLength) return clean;
 
-    let prefix = clean.slice(0, maxLength);
-    const openKeep = prefix.lastIndexOf("⟦KEEP_");
-    if (openKeep >= 0 && prefix.indexOf("⟧", openKeep) < 0) {
-      prefix = prefix.slice(0, openKeep);
-    }
+    const safeMaxLength = adjustSplitIndexForKeepPlaceholder(clean, maxLength);
+    const prefix = clean.slice(0, safeMaxLength);
 
     const sentenceBoundary = Math.max(
       prefix.lastIndexOf(". "),
@@ -3251,7 +3555,10 @@
 
   function extractReadableText(root, options = null) {
     const parts = [];
-    appendReadableText(root, parts, true, options);
+    const nextOptions = root?.tagName === "LI"
+      ? { ...(options || {}), skipNestedLists: true }
+      : options;
+    appendReadableText(root, parts, true, nextOptions);
     return parts.join("");
   }
 
@@ -3268,6 +3575,7 @@
     const element = node;
     if (!isRoot && element.closest?.(".llm-bilingual-translation")) return;
     if (element.matches?.("script,style,noscript,template")) return;
+    if (!isRoot && options?.skipNestedLists && (element.tagName === "UL" || element.tagName === "OL")) return;
     if (!isRoot && element.matches?.(SKIPPED_EMBEDDED_CHILD_SELECTOR)) return;
     if (!isRoot && !isElementVisibleForTextExtraction(element)) return;
 
@@ -3516,7 +3824,12 @@
         if (insertionTarget && insertionTarget !== element) {
           insertionTarget.insertAdjacentElement("afterend", node);
         } else {
-          element.appendChild(node);
+          const firstSublist = findFirstDirectSublist(element);
+          if (firstSublist) {
+            element.insertBefore(node, firstSublist);
+          } else {
+            element.appendChild(node);
+          }
         }
       } else {
         (insertionTarget || element).insertAdjacentElement("afterend", node);
@@ -3821,7 +4134,7 @@
     if (!itemText) return null;
 
     return Array.from(element.querySelectorAll("a[href]"))
-      .filter((link) => link.closest("li") === element && isElementVisible(link))
+      .filter((link) => link.closest("li") === element && !isInsideNestedSublistOf(link, element) && isElementVisible(link))
       .map((link) => ({
         link,
         text: normalizeText(getCleanText(link)),
