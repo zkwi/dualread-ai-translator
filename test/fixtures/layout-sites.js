@@ -229,6 +229,125 @@ const fixtures = [
       <section><article data-unit class="card"><b>Customer review</b><p data-test-source>The controls are easy to learn, the sound is balanced, and the battery lasted through several long trips.</p><div class="actions" data-control>Helpful · Report</div></article></section>
       </main>
     `
+  },
+  {
+    key: "youtube-mobile-card",
+    site: "YouTube Mobile Card",
+    archetype: "窄屏移动端复杂媒体卡片、嵌套 Flex/Grid、元数据与右侧菜单按钮",
+    extraCss: `
+      .yt-mobile-lockup { display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 12px; align-items: start; }
+      .yt-mobile-body { min-width: 0; }
+      .yt-mobile-head { display: flex; align-items: flex-start; gap: 8px; }
+      .yt-mobile-title { flex: 1; min-width: 0; font-size: 16px; font-weight: 700; line-height: 1.35; margin: 0; }
+      .yt-mobile-menu { flex: 0 0 auto; width: 32px; height: 32px; padding: 0; display: grid; place-items: center; }
+      .yt-mobile-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; font-size: 12px; color: #667085; }
+      @media (max-width: 520px) {
+        .yt-mobile-lockup { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+      }
+    `,
+    html: `
+      <main>
+        <article data-unit class="card">
+          <div class="yt-mobile-lockup">
+            <div class="fake-image" data-stable style="height:110px;border-radius:8px"></div>
+            <div class="yt-mobile-body">
+              <div class="yt-mobile-head">
+                <h3 data-test-source class="yt-mobile-title">Building resilient mobile web cards without shifting adjacent action buttons during live translation</h3>
+                <button data-control class="yt-mobile-menu" aria-label="More options">⋮</button>
+              </div>
+              <div class="yt-mobile-meta"><span>Engineering Channel</span><span>184K views · 3mo ago</span></div>
+              <p data-test-source style="margin:8px 0 0;font-size:14px;line-height:1.45">A compact summary beneath the video lockup headline should remain within the card width on narrow mobile viewports.</p>
+              <div class="actions" data-control><button type="button">Like</button><button type="button">Share</button><button type="button">Save</button></div>
+            </div>
+          </div>
+        </article>
+      </main>
+    `
+  },
+  {
+    key: "nested-table-blocks",
+    site: "Nested Table & Semantic Blocks",
+    archetype: "嵌套表格单元格、单元格内多段正文、多段引用块与嵌套列表",
+    exactTranslationCount: true,
+    extraCss: `
+      .nested-spec-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+      .nested-spec-table th, .nested-spec-table td { border: 1px solid #cbd5e1; padding: 8px; vertical-align: top; overflow-wrap: anywhere; }
+      .nested-inner-table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 12px; background: #f8fafc; }
+      .nested-inner-table td { border: 1px solid #dbe2ea; padding: 4px 6px; }
+      .nested-quote { border-left: 3px solid #94a3b8; margin: 14px 0; padding: 8px 14px; background: #f8fafc; }
+    `,
+    html: `
+      <main>
+        <article class="card">
+          <table class="nested-spec-table">
+            <tbody>
+              <tr data-unit>
+                <th style="width:24%">Details</th>
+                <td>
+                  <p data-test-source style="margin:0 0 8px">First explanatory paragraph inside a table cell should be translated individually without duplicating the parent cell text.</p>
+                  <p data-test-source style="margin:0">Second explanatory paragraph inside the same table cell verifies that sibling semantic blocks stay ordered cleanly.</p>
+                </td>
+              </tr>
+              <tr data-unit>
+                <th>Metrics</th>
+                <td>
+                  <p data-test-source style="margin:0 0 8px">An embedded specification table can sit beside prose paragraphs while short dense metric cells remain untouched.</p>
+                  <table class="nested-inner-table">
+                    <tbody>
+                      <tr><td>Latency</td><td>14 ms</td></tr>
+                      <tr><td>Status</td><td>Stable</td></tr>
+                    </tbody>
+                  </table>
+                  <p data-test-source style="margin:0">Closing summary after the nested table must stay inside the outer cell rather than inserting into a table row.</p>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <blockquote data-unit class="nested-quote">
+            <p data-test-source style="margin:0 0 8px">Multi-paragraph quotations should translate each child paragraph once instead of duplicating the combined quote block.</p>
+            <p data-test-source style="margin:0">Keeping each paragraph separate preserves clear alignment between the original quotation and its translation.</p>
+          </blockquote>
+          <ul style="padding-left:20px;margin:12px 0 0">
+            <li data-unit>
+              <p data-test-source style="margin:0 0 6px">Parent list item introduces the nested checklist without repeating nested child item text.</p>
+              <ul style="padding-left:18px;margin:6px 0 0">
+                <li data-test-source>Nested child list item should receive its own single translation block inside the list item.</li>
+              </ul>
+            </li>
+          </ul>
+        </article>
+      </main>
+    `
+  },
+  {
+    key: "dark-page-light-card",
+    site: "Dark Page Light Card",
+    archetype: "暗黑页面背景、内嵌浅色白底卡片与深色卡片混排、局部主题标注",
+    colorScheme: "dark",
+    bodyStyle: "margin:0;padding:0;background:#0f172a;color:#f8fafc",
+    extraCss: `
+      html, body { background: #0f172a !important; color: #f8fafc !important; }
+      .light-embed-card { background: #ffffff !important; color: #111827 !important; border: 1px solid #cbd5e1 !important; border-radius: 12px; padding: 16px; margin: 0 0 16px; }
+      .light-embed-card h2 { margin: 0 0 8px; color: #0f172a !important; font-size: 18px; }
+      .light-embed-card .actions { color: #475569 !important; }
+      .dark-native-card { background: #1e293b !important; color: #f8fafc !important; border: 1px solid #334155 !important; border-radius: 12px; padding: 16px; margin: 0 0 16px; }
+      .dark-native-card h2 { margin: 0 0 8px; color: #f8fafc !important; font-size: 18px; }
+      .dark-native-card .actions { color: #94a3b8 !important; }
+    `,
+    html: `
+      <main>
+        <article id="light-embed-card" data-unit data-expected-local-theme="light" class="light-embed-card">
+          <h2>Embedded Light Surface</h2>
+          <p data-test-source style="margin:0;color:#111827">Embedded documentation panels often keep a bright white paper surface even when the surrounding application uses a dark theme.</p>
+          <div class="actions" data-control><span>Copy link</span><span>Share</span></div>
+        </article>
+        <article id="dark-native-card" data-unit data-expected-local-theme="dark" class="dark-native-card">
+          <h2>Native Dark Surface</h2>
+          <p data-test-source style="margin:0;color:#e2e8f0">Native dark cards keep light typography on a deep slate background so mixed light and dark surfaces remain balanced.</p>
+          <div class="actions" data-control><span>Bookmark</span><span>Reply</span></div>
+        </article>
+      </main>
+    `
   }
 ];
 
