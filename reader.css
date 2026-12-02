@@ -10,6 +10,8 @@
   --canvas: #f5f5f2;
   --accent: #1769e0;
   --accent-strong: #0f55bd;
+  --action-bg: #1769e0;
+  --action-ink: #ffffff;
   --warning: #b45309;
   --danger: #b42318;
   --term-bg: #f2ead8;
@@ -35,6 +37,8 @@
     --canvas: #09111e;
     --accent: #5da3ff;
     --accent-strong: #8dc0ff;
+    --action-bg: #1d63cc;
+    --action-ink: #ffffff;
     --warning: #fdba74;
     --danger: #ffaaa3;
     --term-bg: #39352c;
@@ -134,9 +138,15 @@ button {
   box-shadow: 0 1px 3px rgba(16, 35, 63, 0.14);
 }
 
+.level-tabs button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 .level-tabs button:focus-visible,
 .action:focus-visible,
 mark.term:focus-visible,
+.vocab-card:focus-visible,
 .toggle input:focus-visible,
 .tr-toggle:focus-visible,
 .section-toggle:focus-visible,
@@ -173,10 +183,10 @@ mark.term:focus-visible,
 
 .action {
   padding: 6px 14px;
-  border: 1px solid var(--accent);
+  border: 1px solid var(--action-bg);
   border-radius: 999px;
-  background: var(--accent);
-  color: #fff;
+  background: var(--action-bg);
+  color: var(--action-ink);
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
@@ -372,7 +382,7 @@ main {
   top: 0.55em;
   left: -40px;
   width: 28px;
-  color: var(--line-strong);
+  color: var(--muted);
   font: 12px/1 var(--font-ui);
   text-align: right;
   content: attr(data-n);
@@ -949,7 +959,8 @@ strong.key {
   .state-actions,
   .notice button,
   .tr-toggle,
-  .section-toggle {
+  .section-toggle,
+  .legend-translate {
     display: none !important;
   }
 
@@ -974,8 +985,24 @@ strong.key {
     border: 0;
   }
 
-  .card,
-  .note-card blockquote {
+  .article-body p[data-n] {
+    padding-left: 28px;
+  }
+
+  .article-body p[data-n]::before {
+    display: block;
+    left: 0;
+    width: 22px;
+  }
+
+  .article-body .zh {
+    margin-left: 28px;
+  }
+
+  .vocab-card,
+  .note-card,
+  .note-card blockquote,
+  .translation p {
     break-inside: avoid;
   }
 

@@ -9,6 +9,18 @@ const PING_INTERVAL_MS = 20000;
 // 译文排在词汇之后输出，段末的“译”按钮能尽早可用；语法等补充内容最后生成。
 const PROGRESS_SECTIONS = ["ARTICLE", "KEY", "VOCAB", "TRANSLATION", "GRAMMAR", "SENTENCES", "PARAGRAPHS"];
 const NOTE_SECTIONS = ["VOCAB", "GRAMMAR", "SENTENCES", "PARAGRAPHS", "TRANSLATION"];
+const SETTINGS_SYNC_KEYS = new Set([
+  "provider",
+  "apiUrl",
+  "apiKey",
+  "model",
+  "disableThinking",
+  "thinkingStrategy",
+  "detectedThinkingStrategy",
+  "thinkingStrategyDetectionKey",
+  "uiLanguage",
+  "targetLanguage"
+]);
 
 const elements = {
   levelButtons: Array.from(document.querySelectorAll("[data-level]")),
@@ -56,6 +68,8 @@ const state = {
   finishedAt: 0,
   lastParsed: null,
   vocab: [],
+  activePopoverVocab: null,
+  articleNodes: [],
   renderTimer: null,
   pingTimer: null,
   tickTimer: null
@@ -64,18 +78,72 @@ const state = {
 // 流式期间每 120ms 重绘一次：内容没变就不动 DOM，避免冲掉读者正在选中的文字和键盘焦点。
 const renderedHtml = new WeakMap();
 const TYPING_MARK = "<!--typing-->";
+let parseCache = createParseCache();
+let settingsRefreshSeq = 0;
 
 applyI18n(document);
 init();
 
-async function init() {
+function createParseCache() {
+  return {
+    articleRaw: null,
+    articleBlocks: [],
+    articleParagraphs: [],
+    articleWords: 0,
+    keyRaw: null,
+    keySentences: [],
+    vocabRaw: null,
+    vocabItems: [],
+    highlightArticleRaw: null,
+    highlightKeyRaw: null,
+    highlightVocabRaw: null,
+    ranges: [],
+    highlightedHtmls: [],
+    termCount: 0,
+    keyCount: 0,
+    translationRaw: null,
+    translationMap: null,
+    completeText: null,
+    isComplete: false,
+    sectionSignature: Object.create(null),
+    sectionCounts: Object.create(null),
+    sectionHtml: Object.create(null)
+  };
+}
+
+function resetRenderedCaches() {
+  parseCache.sectionSignature = Object.create(null);
+  renderedHtml.delete(elements.source);
+  renderedHtml.delete(elements.notices);
+  renderedHtml.delete(elements.studyNav);
+  for (const name of NOTE_SECTIONS) {
+    const container = document.getElementById(`study-${name}`)?.querySelector("[data-container]");
+    if (container) renderedHtml.delete(container);
+  }
+}
+
+async function refreshSettings({ rerender = false } = {}) {
+  const seq = ++settingsRefreshSeq;
   try {
-    state.settings = await chrome.runtime.sendMessage({ action: "get_settings" });
-    await setUiLanguage(state.settings?.uiLanguage);
-    applyI18n(document);
+    const next = await chrome.runtime.sendMessage({ action: "get_settings" });
+    if (seq !== settingsRefreshSeq || !next) return;
+    const prevLang = state.settings?.uiLanguage;
+    state.settings = next;
+    const langChanged = prevLang !== undefined && next.uiLanguage !== prevLang;
+    await setUiLanguage(next.uiLanguage);
+    if (seq !== settingsRefreshSeq) return;
+    if (!rerender || langChanged) {
+      applyI18n(document);
+      if (langChanged) resetRenderedCaches();
+    }
+    if (rerender) render();
   } catch (error) {
     // 读不到设置时页面照常打开，生成请求会由后台给出明确错误。
   }
+}
+
+async function init() {
+  await refreshSettings({ rerender: false });
 
   try {
     const stored = await chrome.storage.local.get({
@@ -125,6 +193,13 @@ function bindEvents() {
   elements.stateRetry.addEventListener("click", () => start());
   elements.stateSettings.addEventListener("click", openSettings);
 
+  chrome.storage?.onChanged?.addListener?.((changes, areaName) => {
+    if (areaName !== "local" || !changes) return;
+    if (Object.keys(changes).some((key) => SETTINGS_SYNC_KEYS.has(key))) {
+      refreshSettings({ rerender: true });
+    }
+  });
+
   // 手机工具栏会随语言和宽度换行，按实际高度为章节跳转留出空间。
   const toolbar = document.querySelector(".toolbar");
   const syncToolbarHeight = () => document.documentElement.style.setProperty("--toolbar-height", `${Math.ceil(toolbar.getBoundingClientRect().height)}px`);
@@ -161,7 +236,7 @@ function bindEvents() {
     }
     const toggle = event.target.closest("#article button[data-tr]");
     if (toggle) {
-      toggleParagraphTranslation(Number(toggle.dataset.tr));
+      toggleParagraphTranslation(toggle.dataset.tr);
       return;
     }
   });
@@ -179,6 +254,7 @@ function bindEvents() {
 }
 
 function setLevel(level) {
+  if (state.error?.code === "source-missing") return;
   const next = Study.normalizeStudyLevel(level);
   if (next === state.level && state.phase !== "error" && state.phase !== "stopped") return;
   state.level = next;
@@ -189,6 +265,12 @@ function setLevel(level) {
 function start(options = {}) {
   hidePopover();
   state.revealed.clear();
+  state.articleNodes = [];
+  parseCache = createParseCache();
+  elements.article.textContent = "";
+  renderedHtml.delete(elements.article);
+  refreshSettings({ rerender: true });
+
   let port = null;
   try {
     port = ensurePort();
@@ -333,23 +415,108 @@ function scheduleRender() {
   state.renderTimer = setTimeout(render, RENDER_INTERVAL_MS);
 }
 
+function annotateParagraphSlots(blocks) {
+  const counts = new Map();
+  return blocks.map((block) => {
+    if (block.type !== "paragraph") return block;
+    const seen = (counts.get(block.n) || 0) + 1;
+    counts.set(block.n, seen);
+    return { ...block, slotKey: seen === 1 ? String(block.n) : `${block.n}-${seen}` };
+  });
+}
+
+function resolveMemoizedLesson(parsed) {
+  const { sections } = parsed;
+  const articleRaw = sections.ARTICLE ?? "";
+  if (articleRaw !== parseCache.articleRaw) {
+    parseCache.articleRaw = articleRaw;
+    parseCache.articleBlocks = annotateParagraphSlots(Study.parseArticleBlocks(articleRaw));
+    parseCache.articleParagraphs = parseCache.articleBlocks.filter((block) => block.type === "paragraph");
+    parseCache.articleWords = Study.countEnglishWords(parseCache.articleParagraphs.map((block) => block.text).join(" "));
+  }
+
+  const keyRaw = sections.KEY ?? "";
+  if (keyRaw !== parseCache.keyRaw) {
+    parseCache.keyRaw = keyRaw;
+    parseCache.keySentences = Study.parseKeySentences(keyRaw);
+  }
+
+  const vocabRaw = sections.VOCAB ?? "";
+  if (vocabRaw !== parseCache.vocabRaw) {
+    parseCache.vocabRaw = vocabRaw;
+    parseCache.vocabItems = Study.parseVocabItems(vocabRaw);
+  }
+  state.vocab = parseCache.vocabItems;
+
+  if (parseCache.highlightArticleRaw !== articleRaw
+    || parseCache.highlightKeyRaw !== keyRaw
+    || parseCache.highlightVocabRaw !== vocabRaw) {
+    parseCache.highlightArticleRaw = articleRaw;
+    parseCache.highlightKeyRaw = keyRaw;
+    parseCache.highlightVocabRaw = vocabRaw;
+    parseCache.ranges = Study.buildParagraphHighlights(
+      parseCache.articleParagraphs.map((block) => block.text),
+      parseCache.keySentences,
+      parseCache.vocabItems
+    );
+    parseCache.highlightedHtmls = parseCache.articleParagraphs.map((block, index) => (
+      renderHighlightedText(block.text, parseCache.ranges[index])
+    ));
+    let terms = 0;
+    let keys = 0;
+    for (const list of parseCache.ranges) {
+      for (const range of list) {
+        if (range.kind === "term") terms += 1;
+        else if (range.kind === "key") keys += 1;
+      }
+    }
+    parseCache.termCount = terms;
+    parseCache.keyCount = keys;
+  }
+
+  const translationRaw = sections.TRANSLATION ?? "";
+  if (translationRaw !== parseCache.translationRaw) {
+    parseCache.translationRaw = translationRaw;
+    parseCache.translationMap = buildTranslationMap(translationRaw);
+  }
+
+  return {
+    blocks: parseCache.articleBlocks,
+    paragraphs: parseCache.articleParagraphs,
+    words: parseCache.articleWords,
+    highlightedHtmls: parseCache.highlightedHtmls,
+    termCount: parseCache.termCount,
+    keyCount: parseCache.keyCount,
+    translation: parseCache.translationMap
+  };
+}
+
+function isCurrentStudyComplete() {
+  if (parseCache.completeText !== state.text) {
+    parseCache.completeText = state.text;
+    parseCache.isComplete = Study.isCompleteStudyOutput(state.text);
+  }
+  return parseCache.isComplete;
+}
+
 function render() {
   clearTimeout(state.renderTimer);
   state.renderTimer = null;
   const parsed = Study.parseStudyOutput(state.text, !isBusy());
   state.lastParsed = parsed;
+  const lesson = resolveMemoizedLesson(parsed);
 
   renderToolbar();
-  const blocking = getBlockingState(parsed);
+  const blocking = getBlockingState(parsed, lesson);
   elements.statePanel.hidden = !blocking;
   elements.paper.hidden = Boolean(blocking);
   if (blocking) {
     hidePopover();
     renderStatePanel(blocking);
-    renderStudySections(null);
+    renderStudySections(null, null);
   } else {
-    renderArticle(parsed);
-    renderStudySections(parsed);
+    renderArticle(parsed, lesson);
+    renderStudySections(parsed, lesson);
   }
   renderProgress();
   renderFooter();
@@ -366,16 +533,18 @@ function setText(element, text) {
 }
 
 function renderToolbar() {
+  const busy = isBusy();
+  const sourceMissing = !busy && state.error?.code === "source-missing";
   elements.levelButtons.forEach((button) => {
     button.setAttribute("aria-pressed", String(button.dataset.level === state.level));
+    button.disabled = sourceMissing;
   });
-  const busy = isBusy();
   setText(elements.actionButton, busy ? t("studyStop", [], "停止") : t("studyRegenerate", [], "重新生成"));
   elements.actionButton.classList.toggle("is-stop", busy);
-  elements.actionButton.disabled = !busy && state.error?.code === "source-missing";
+  elements.actionButton.disabled = sourceMissing;
 }
 
-function getBlockingState(parsed) {
+function getBlockingState(parsed, lesson) {
   if (parsed.flags.has("NOT_ENGLISH")) {
     return {
       title: t("studyNotEnglishTitle", [], "这部分内容不是英文"),
@@ -388,7 +557,7 @@ function getBlockingState(parsed) {
       message: t("studyNoContentHint", [], "可以先在原网页选中想精读的段落，再右键选择「用 AI 学习模式阅读」。")
     };
   }
-  const hasArticle = Study.parseArticleBlocks(parsed.sections.ARTICLE).length > 0;
+  const hasArticle = Boolean(lesson?.blocks?.length);
   // 输出格式异常时可能“完成”了却没有正文，给出明确提示，不留一页空白。
   if (state.phase === "done" && !hasArticle) {
     return {
@@ -416,7 +585,190 @@ function renderStatePanel(blocking) {
   elements.stateSettings.hidden = !blocking.settings;
 }
 
-function renderArticle(parsed) {
+function restoreActiveTermState(paragraphEl, focusedVocab) {
+  if (state.activePopoverVocab !== null && !elements.popover.hidden) {
+    const activeMark = paragraphEl.querySelector(`mark.term[data-vocab="${state.activePopoverVocab}"]`);
+    if (activeMark) {
+      activeMark.classList.add("active");
+      activeMark.setAttribute("aria-expanded", "true");
+    }
+  }
+  if (focusedVocab != null) {
+    paragraphEl.querySelector(`mark.term[data-vocab="${focusedVocab}"]`)?.focus({ preventScroll: true });
+  }
+}
+
+function createParagraphToggle(slotKey, open, toggleLabel, toggleText) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "tr-toggle";
+  button.dataset.tr = slotKey;
+  button.setAttribute("aria-expanded", String(open));
+  button.setAttribute("aria-controls", `zh-${slotKey}`);
+  button.setAttribute("aria-label", toggleLabel);
+  button.textContent = toggleText;
+  return button;
+}
+
+function createParagraphTranslationNode(slotKey, translated, open) {
+  const node = document.createElement("p");
+  node.className = "zh";
+  node.id = `zh-${slotKey}`;
+  node.hidden = !open;
+  node.textContent = translated;
+  return node;
+}
+
+function insertArticleNodeAt(index, node) {
+  let prevNode = null;
+  for (let j = index - 1; j >= 0; j -= 1) {
+    const prev = state.articleNodes[j];
+    if (prev) {
+      prevNode = prev.zhEl || prev.el;
+      break;
+    }
+  }
+  if (prevNode) prevNode.after(node);
+  else elements.article.prepend(node);
+}
+
+// 按段就地更新正文和译文，避免 @@TRANSLATION 流式更新时重建整篇 #article 冲掉选区与焦点。
+function reconcileArticleDom(lesson, streamingArticle) {
+  const { blocks, highlightedHtmls, translation } = lesson;
+  if (state.articleNodes.length === 0 && elements.article.childNodes.length > 0) {
+    elements.article.textContent = "";
+    renderedHtml.delete(elements.article);
+  }
+
+  const toggleLabel = t("studyParagraphTranslationAria", [], "本段译文");
+  const toggleText = t("studyTranslateButton", [], "译");
+  let paragraphIndex = 0;
+
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    const typing = streamingArticle && index === blocks.length - 1;
+    const existing = state.articleNodes[index];
+
+    if (block.type === "heading") {
+      if (existing && existing.type === "heading") {
+        if (existing.text !== block.text) {
+          existing.el.textContent = block.text;
+          existing.text = block.text;
+        }
+        existing.el.classList.toggle("typing", typing);
+        continue;
+      }
+      if (existing) {
+        existing.el.remove();
+        existing.zhEl?.remove();
+      }
+      const heading = document.createElement("h2");
+      heading.textContent = block.text;
+      if (typing) heading.classList.add("typing");
+      insertArticleNodeAt(index, heading);
+      state.articleNodes[index] = { type: "heading", el: heading, text: block.text };
+      continue;
+    }
+
+    const slotKey = block.slotKey;
+    const highlightedHtml = highlightedHtmls[paragraphIndex] || "";
+    paragraphIndex += 1;
+    const translated = translation.paragraphs.get(slotKey) || "";
+    const open = Boolean(translated) && state.revealed.has(slotKey);
+
+    if (existing && existing.type === "paragraph" && existing.slotKey === slotKey) {
+      if (existing.n !== block.n) {
+        existing.el.dataset.n = String(block.n);
+        existing.n = block.n;
+      }
+      existing.el.classList.toggle("typing", typing);
+
+      if (existing.highlightedHtml !== highlightedHtml) {
+        const focusedVocab = existing.el.contains(document.activeElement)
+          ? document.activeElement?.dataset?.vocab
+          : null;
+        if (existing.toggleEl) existing.toggleEl.remove();
+        existing.el.innerHTML = highlightedHtml;
+        if (existing.toggleEl) existing.el.appendChild(existing.toggleEl);
+        existing.highlightedHtml = highlightedHtml;
+        restoreActiveTermState(existing.el, focusedVocab);
+      }
+
+      if (translated) {
+        if (!existing.toggleEl) {
+          existing.toggleEl = createParagraphToggle(slotKey, open, toggleLabel, toggleText);
+          existing.el.appendChild(existing.toggleEl);
+        } else {
+          if (existing.toggleEl.textContent !== toggleText) existing.toggleEl.textContent = toggleText;
+          if (existing.toggleEl.getAttribute("aria-label") !== toggleLabel) {
+            existing.toggleEl.setAttribute("aria-label", toggleLabel);
+          }
+          existing.toggleEl.setAttribute("aria-expanded", String(open));
+        }
+
+        if (!existing.zhEl) {
+          existing.zhEl = createParagraphTranslationNode(slotKey, translated, open);
+          existing.el.after(existing.zhEl);
+        } else {
+          if (existing.zhEl.textContent !== translated) existing.zhEl.textContent = translated;
+          if (existing.zhEl.hidden !== !open) existing.zhEl.hidden = !open;
+        }
+      } else {
+        if (existing.toggleEl) {
+          existing.toggleEl.remove();
+          existing.toggleEl = null;
+        }
+        if (existing.zhEl) {
+          existing.zhEl.remove();
+          existing.zhEl = null;
+        }
+      }
+      continue;
+    }
+
+    if (existing) {
+      existing.el.remove();
+      existing.zhEl?.remove();
+    }
+
+    const paragraph = document.createElement("p");
+    paragraph.id = `p-${slotKey}`;
+    paragraph.dataset.n = String(block.n);
+    if (typing) paragraph.classList.add("typing");
+    paragraph.innerHTML = highlightedHtml;
+
+    let toggleEl = null;
+    let zhEl = null;
+    if (translated) {
+      toggleEl = createParagraphToggle(slotKey, open, toggleLabel, toggleText);
+      paragraph.appendChild(toggleEl);
+      zhEl = createParagraphTranslationNode(slotKey, translated, open);
+    }
+
+    insertArticleNodeAt(index, paragraph);
+    if (zhEl) paragraph.after(zhEl);
+    restoreActiveTermState(paragraph, null);
+    state.articleNodes[index] = {
+      type: "paragraph",
+      slotKey,
+      n: block.n,
+      el: paragraph,
+      zhEl,
+      toggleEl,
+      highlightedHtml
+    };
+  }
+
+  if (state.articleNodes.length > blocks.length) {
+    for (let index = blocks.length; index < state.articleNodes.length; index += 1) {
+      state.articleNodes[index].el.remove();
+      state.articleNodes[index].zhEl?.remove();
+    }
+    state.articleNodes.length = blocks.length;
+  }
+}
+
+function renderArticle(parsed, lesson) {
   const { sections } = parsed;
   const source = state.source;
   setHtml(elements.source, source ? renderSourceLine(source) : "");
@@ -426,20 +778,11 @@ function renderArticle(parsed) {
   const documentTitle = title ? `${title} - ${pageTitle}` : pageTitle;
   if (document.title !== documentTitle) document.title = documentTitle;
 
-  const blocks = Study.parseArticleBlocks(sections.ARTICLE);
-  const paragraphs = blocks.filter((block) => block.type === "paragraph");
-  state.vocab = Study.parseVocabItems(sections.VOCAB);
-  const ranges = Study.buildParagraphHighlights(
-    paragraphs.map((block) => block.text),
-    Study.parseKeySentences(sections.KEY),
-    state.vocab
-  );
-  const translation = buildTranslationMap(sections.TRANSLATION);
   elements.paper.classList.toggle("hide-gloss", !state.showGloss);
-
   renderNotices(parsed);
 
-  if (!blocks.length) {
+  if (!lesson.blocks.length) {
+    state.articleNodes = [];
     setText(elements.meta, "");
     setHtml(elements.article, isBusy()
       ? `<p class="pending typing">${escapeHtml(t("studyProgressExtracting", [], "正在从页面文字中提取正文"))}</p>`
@@ -448,36 +791,16 @@ function renderArticle(parsed) {
   }
 
   const streamingArticle = isBusy() && parsed.current === "ARTICLE";
-  const toggleLabel = escapeHtml(t("studyParagraphTranslationAria", [], "本段译文"));
-  const toggleText = escapeHtml(t("studyTranslateButton", [], "译"));
-  let paragraphIndex = 0;
-  setHtml(elements.article, blocks.map((block, index) => {
-    const typing = streamingArticle && index === blocks.length - 1 ? " typing" : "";
-    if (block.type === "heading") return `<h2 class="${typing.trim()}">${escapeHtml(block.text)}</h2>`;
-    const highlighted = renderHighlightedText(block.text, ranges[paragraphIndex]);
-    paragraphIndex += 1;
-    // 译文默认收起，只由段末的“译”按钮切换；revealed 记录展开状态，重绘时保持一致。
-    const translated = translation.paragraphs.get(block.n) || "";
-    const open = Boolean(translated) && state.revealed.has(block.n);
-    const toggle = translated
-      ? `<button type="button" class="tr-toggle" data-tr="${block.n}" aria-expanded="${open}" aria-controls="zh-${block.n}" aria-label="${toggleLabel}">${toggleText}</button>`
-      : "";
-    return `<p id="p-${block.n}" data-n="${block.n}" class="${typing.trim()}">${highlighted}${toggle}</p>`
-      + (translated ? `<p class="zh" id="zh-${block.n}"${open ? "" : " hidden"}>${escapeHtml(translated)}</p>` : "");
-  }).join(""));
+  reconcileArticleDom(lesson, streamingArticle);
 
   // 正文还在生成时统计会不停跳动（“1 词 · 0 处重点词汇”），写完再显示。
   if (streamingArticle) {
     setText(elements.meta, "");
     return;
   }
-  const allRanges = ranges.flat();
-  const words = Study.countEnglishWords(paragraphs.map((block) => block.text).join(" "));
-  const terms = allRanges.filter((range) => range.kind === "term").length;
-  const keys = allRanges.filter((range) => range.kind === "key").length;
-  const minutes = String(Math.max(1, Math.round(words / 200)));
-  setText(elements.meta, t("studyMeta", [String(words), minutes, String(terms), String(keys)],
-    `${words} 词 · 约 ${minutes} 分钟读完 · ${terms} 处重点词汇 · ${keys} 句关键句`));
+  const minutes = String(Math.max(1, Math.round(lesson.words / 200)));
+  setText(elements.meta, t("studyMeta", [String(lesson.words), minutes, String(lesson.termCount), String(lesson.keyCount)],
+    `${lesson.words} 词 · 约 ${minutes} 分钟读完 · ${lesson.termCount} 处重点词汇 · ${lesson.keyCount} 句关键句`));
 }
 
 function renderSourceLine(source) {
@@ -511,7 +834,7 @@ function renderNotices(parsed) {
   }
   if (state.repetition) {
     notices.push({ text: t("studyNoticeRepetition", [], "AI 输出出现重复，已自动停止。可以点「重新生成」再试一次。") });
-  } else if (state.phase === "done" && (state.finishReason === "length" || !Study.isCompleteStudyOutput(state.text))) {
+  } else if (state.phase === "done" && (state.finishReason === "length" || !isCurrentStudyComplete())) {
     notices.push({ text: t("studyNoticeIncomplete", [], "AI 输出不完整，后面的内容可能缺失。可以点「重新生成」重试。") });
   }
   if (state.phase === "error") {
@@ -557,53 +880,68 @@ function renderHighlightedText(text, ranges) {
 }
 
 function buildTranslationMap(md) {
-  const blocks = Study.parseArticleBlocks(md);
+  const blocks = annotateParagraphSlots(Study.parseArticleBlocks(md));
+  const paragraphs = blocks.filter((block) => block.type === "paragraph");
   return {
     blocks,
     count: blocks.length,
-    paragraphs: new Map(blocks.filter((block) => block.type === "paragraph").map((block) => [block.n, block.text])),
+    paragraphs: new Map(paragraphs.map((block) => [block.slotKey, block.text])),
     headings: blocks.filter((block) => block.type === "heading").map((block) => block.text)
   };
 }
 
-function renderStudySections(parsed) {
+function renderStudySections(parsed, lesson) {
   const visible = Boolean(parsed?.sections?.ARTICLE);
   const busy = isBusy();
+  const interrupted = state.phase === "stopped" || state.phase === "error";
   const counts = {};
+  const visibleSections = [];
 
   for (const name of NOTE_SECTIONS) {
     const section = document.getElementById(`study-${name}`);
-    section.hidden = !visible;
-    if (!visible) continue;
+    const value = parsed?.sections?.[name];
+    // 手动停止或报错后，未生成的章节直接隐藏，避免误报“AI 没有返回这一部分”。
+    const sectionVisible = visible && !(interrupted && (value === undefined || !value));
+    section.hidden = !sectionVisible;
+    if (!sectionVisible) continue;
+    visibleSections.push(name);
 
     const container = section.querySelector("[data-container]");
-    const value = parsed.sections[name];
+    const signature = value === undefined ? (busy ? "\u0000pending" : "\u0000missing") : value;
     let count = 0;
     let html = "";
-    if (value === undefined) {
-      html = `<p class="pending">${escapeHtml(busy
-        ? t("studyPendingSection", [], "等待生成…")
-        : t("studyMissingSection", [], "AI 没有返回这一部分。"))}</p>`;
-    } else if (name === "VOCAB") {
-      count = state.vocab.length;
-      html = state.vocab.map((item, index) => (
-        `<div class="card vocab-card" id="v-${index}">${renderVocabCard(item, index, false)}</div>`
-      )).join("");
-    } else if (name === "TRANSLATION") {
-      const translation = buildTranslationMap(value);
-      count = translation.paragraphs.size;
-      html = translation.blocks.map((block) => (block.type === "heading"
-        ? `<h3>${escapeHtml(block.text)}</h3>`
-        : `<p data-n="${block.n}">${escapeHtml(block.text)}</p>`
-      )).join("");
-    } else if (name === "PARAGRAPHS") {
-      const items = Study.parseOutlineItems(value);
-      count = items.length;
-      html = items.length ? `<ul class="outline">${items.map(renderOutlineItem).join("")}</ul>` : "";
+    if (parseCache.sectionSignature[name] === signature) {
+      count = parseCache.sectionCounts[name];
+      html = parseCache.sectionHtml[name];
     } else {
-      const items = Study.parseNoteItems(value);
-      count = items.length;
-      html = renderNoteCards(items);
+      if (value === undefined) {
+        html = `<p class="pending">${escapeHtml(busy
+          ? t("studyPendingSection", [], "等待生成…")
+          : t("studyMissingSection", [], "AI 没有返回这一部分。"))}</p>`;
+      } else if (name === "VOCAB") {
+        count = state.vocab.length;
+        html = state.vocab.map((item, index) => (
+          `<div class="card vocab-card" id="v-${index}" tabindex="-1">${renderVocabCard(item, index, false)}</div>`
+        )).join("");
+      } else if (name === "TRANSLATION") {
+        const translation = lesson?.translation || buildTranslationMap(value);
+        count = translation.paragraphs.size;
+        html = translation.blocks.map((block) => (block.type === "heading"
+          ? `<h3>${escapeHtml(block.text)}</h3>`
+          : `<p data-n="${block.n}">${escapeHtml(block.text)}</p>`
+        )).join("");
+      } else if (name === "PARAGRAPHS") {
+        const items = Study.parseOutlineItems(value);
+        count = items.length;
+        html = items.length ? `<ul class="outline">${items.map(renderOutlineItem).join("")}</ul>` : "";
+      } else {
+        const items = Study.parseNoteItems(value);
+        count = items.length;
+        html = renderNoteCards(items);
+      }
+      parseCache.sectionSignature[name] = signature;
+      parseCache.sectionCounts[name] = count;
+      parseCache.sectionHtml[name] = html;
     }
     counts[name] = count;
 
@@ -625,8 +963,8 @@ function renderStudySections(parsed) {
   elements.translationToggle.setAttribute("aria-expanded", String(state.translationOpen));
   setText(elements.translationToggle, state.translationOpen ? t("studyCollapse", [], "收起") : t("studyExpand", [], "展开"));
 
-  setHtml(elements.studyNav, visible
-    ? NOTE_SECTIONS.map((name) => (
+  setHtml(elements.studyNav, visibleSections.length
+    ? visibleSections.map((name) => (
       `<a href="#study-${name}">${escapeHtml(getSectionName(name))}`
       + (parsed.sections[name] !== undefined ? `<span>${counts[name]}</span>` : "")
       + "</a>"
@@ -647,14 +985,17 @@ function renderOutlineItem(item) {
 }
 
 // 直接改 DOM 而不整段重绘，保留焦点和读者的选区；状态同步记在 revealed 里，之后的重绘结果与此一致。
-function toggleParagraphTranslation(n) {
-  const zh = document.getElementById(`zh-${n}`);
+function toggleParagraphTranslation(slotKey) {
+  const key = String(slotKey || "");
+  if (!key) return;
+  const zh = document.getElementById(`zh-${key}`);
   if (!zh) return;
-  const open = !state.revealed.has(n);
-  if (open) state.revealed.add(n);
-  else state.revealed.delete(n);
+  const open = !state.revealed.has(key);
+  if (open) state.revealed.add(key);
+  else state.revealed.delete(key);
   zh.hidden = !open;
-  document.querySelector(`#article [data-tr="${n}"]`)?.setAttribute("aria-expanded", String(open));
+  const selectorKey = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(key) : key;
+  document.querySelector(`#article [data-tr="${selectorKey}"]`)?.setAttribute("aria-expanded", String(open));
 }
 
 function renderNoteBody(lines) {
@@ -756,7 +1097,7 @@ function renderProgress() {
 function renderFooter() {
   const model = String(state.settings?.model || "").trim();
   const parts = [];
-  if (state.phase === "done" && !state.repetition && state.finishReason !== "length" && Study.isCompleteStudyOutput(state.text)) {
+  if (state.phase === "done" && !state.repetition && state.finishReason !== "length" && isCurrentStudyComplete()) {
     const seconds = String(Math.max(1, Math.round((state.finishedAt - state.startedAt) / 1000)));
     parts.push(state.cached
       ? t("studyCachedStatus", [], "来自本地缓存，点「重新生成」可重新请求 AI。")
@@ -808,6 +1149,7 @@ function showPopover(mark, options = {}) {
   const item = state.vocab[index];
   if (!item) return;
   hidePopover();
+  state.activePopoverVocab = index;
   const popover = elements.popover;
   popover.innerHTML = `<button type="button" class="popover-close" data-close-popover aria-label="${escapeHtml(t("close", [], "关闭"))}">×</button>`
     + renderVocabCard(item, index, true);
@@ -828,7 +1170,11 @@ function showPopover(mark, options = {}) {
 
 function hidePopover(options = {}) {
   elements.popover.hidden = true;
-  const active = document.querySelector("mark.term.active");
+  const active = document.querySelector("mark.term.active")
+    || (state.activePopoverVocab !== null
+      ? document.querySelector(`#article mark.term[data-vocab="${state.activePopoverVocab}"]`)
+      : null);
+  state.activePopoverVocab = null;
   document.querySelectorAll("mark.term.active").forEach((mark) => {
     mark.classList.remove("active");
     mark.setAttribute("aria-expanded", "false");
@@ -840,7 +1186,9 @@ function showVocabCard(index) {
   hidePopover();
   const card = document.getElementById(`v-${index}`);
   if (!card) return;
+  if (!card.hasAttribute("tabindex")) card.tabIndex = -1;
   card.scrollIntoView({ block: "center" });
+  card.focus({ preventScroll: true });
   card.classList.remove("flash");
   void card.offsetWidth;
   card.classList.add("flash");

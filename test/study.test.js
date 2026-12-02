@@ -107,6 +107,24 @@ function testParseOutputSectionsAndFlags() {
   assert.ok(flagged.flags.has("NOT_ENGLISH"));
   assert.deepStrictEqual(flagged.sections, {});
   assert.ok(study.parseStudyOutput("@@ARTICLE\n¶1 Text.\n@@TRUNCATED\n@@KEY\n- Text.").flags.has("TRUNCATED"));
+
+  // <think> / <thinking> 思考块（含内部草拟标记、流式未闭合与模板预填残余）均应剥离，避免污染协议解析。
+  const withThink = `<think>\nDraft check: @@NOT_ENGLISH\n@@TITLE\nWrong\n@@END\n</think>\n${LESSON}`;
+  const parsedWithThink = study.parseStudyOutput(withThink);
+  assert.strictEqual(parsedWithThink.flags.has("NOT_ENGLISH"), false);
+  assert.strictEqual(parsedWithThink.sections.TITLE, "City opens new library");
+  assert.strictEqual(study.isCompleteStudyOutput(withThink), true);
+
+  const unclosedThink = "<thinking>Still thinking...\n@@NO_CONTENT\n@@TITLE\nDraft";
+  const parsedUnclosed = study.parseStudyOutput(unclosedThink, false);
+  assert.strictEqual(parsedUnclosed.flags.size, 0);
+  assert.deepStrictEqual(parsedUnclosed.sections, {});
+
+  const prefilledThink = "Let me check @@NOT_ENGLISH first.\n</think>\n@@TITLE\nClean title\n@@ARTICLE\n¶1 Real body.";
+  const parsedPrefilled = study.parseStudyOutput(prefilledThink);
+  assert.strictEqual(parsedPrefilled.flags.has("NOT_ENGLISH"), false);
+  assert.strictEqual(parsedPrefilled.sections.TITLE, "Clean title");
+  assert.strictEqual(parsedPrefilled.sections.ARTICLE, "¶1 Real body.");
 }
 
 function testParseArticleBlocks() {
@@ -131,6 +149,22 @@ function testParseArticleBlocks() {
     [7, "Seventh."],
     [8, "Next one."]
   ]);
+
+  // 模型在正文或译文里未留空行、单换行紧跟 ¶n 或 ## 小标题时，也必须正确切块以对齐段落。
+  const tightBlocks = study.parseArticleBlocks(
+    "¶1 First line\nwrapped continuation.\n¶2 Second paragraph.\n## Mid heading\n¶3 Third paragraph."
+  );
+  assert.deepStrictEqual(tightBlocks, [
+    { type: "paragraph", n: 1, text: "First line wrapped continuation." },
+    { type: "paragraph", n: 2, text: "Second paragraph." },
+    { type: "heading", text: "Mid heading" },
+    { type: "paragraph", n: 3, text: "Third paragraph." }
+  ]);
+  const tightTranslationLesson = LESSON.replace(
+    "¶1 市议会周一开放了一座新的公共图书馆，结束了多年的拖延。\n\n## 漫长的等待\n\n¶2 居民们自 2019 年起就为这个项目奔走，称旧馆已经破败不堪。\n\n¶3 官员表示，图书馆将开设课程并提供免费上网服务。",
+    "¶1 市议会周一开放了一座新的公共图书馆，结束了多年的拖延。\n## 漫长的等待\n¶2 居民们自 2019 年起就为这个项目奔走，称旧馆已经破败不堪。\n¶3 官员表示，图书馆将开设课程并提供免费上网服务。"
+  );
+  assert.strictEqual(study.isCompleteStudyOutput(tightTranslationLesson), true, "单换行分段译文应与正文完整对齐");
 }
 
 function testParseListsAndNotes() {
@@ -155,6 +189,37 @@ function testParseListsAndNotes() {
   assert.strictEqual(vocab[3].gloss, "举办", "漏写短义时取释义的第一个义项");
   assert.strictEqual(study.parseVocabItems("- ==resilient== /rɪˈzɪliənt/ adj. able to recover quickly; 有韧性的")[0].gloss, "", "英文释义不硬取短义，避免旁注过长");
   assert.strictEqual(study.parseVocabItems("- ==mar== (mar) v./n. 损害；破坏")[0].gloss, "损害");
+
+  // 顺序无关解析 [gloss] / (base) / /ipa/，并兼容 —— / -- / - 分隔符而不破坏连字符词。
+  const reordered = study.parseVocabItems([
+    "- ==campaigned== (campaign) /kæmˈpeɪn/ [奔走争取] v. 发起运动 —— campaign for sth",
+    "- ==well-known== /ˌwel ˈnəʊn/ [著名] (well-known) adj. well-known 著名的 -- a well-known author",
+    "- ==fallback== /ˈfɔːlbæk/ (fall back) [退路] n. 备用方案 - fallback plan"
+  ].join("\n"));
+  assert.deepStrictEqual(reordered[0], {
+    term: "campaigned",
+    gloss: "奔走争取",
+    base: "campaign",
+    ipa: "kæmˈpeɪn",
+    meaning: "v. 发起运动",
+    note: "campaign for sth"
+  });
+  assert.deepStrictEqual(reordered[1], {
+    term: "well-known",
+    gloss: "著名",
+    base: "",
+    ipa: "ˌwel ˈnəʊn",
+    meaning: "adj. well-known 著名的",
+    note: "a well-known author"
+  });
+  assert.deepStrictEqual(reordered[2], {
+    term: "fallback",
+    gloss: "退路",
+    base: "fall back",
+    ipa: "ˈfɔːlbæk",
+    meaning: "n. 备用方案",
+    note: "fallback plan"
+  });
 
   assert.deepStrictEqual(study.parseOutlineItems(sections.PARAGRAPHS), [
     { from: 1, to: 2, text: "图书馆在长期争取后终于开放。" },
@@ -213,6 +278,51 @@ function testHighlightRanges() {
     [{ term: "low" }, { term: "record" }]
   );
   assert.deepStrictEqual(ordered[1].map((r) => r.index), [1], "后一个词条应在前一个词条之后的位置找，而不是回到开头");
+
+  // 屈折白名单应消除 cite->city、rate->ratio、case->cash、bare->bar、fare->farm 等假阳性，同时保留正当屈折变化。
+  const falsePositiveParagraph = "The city citizen checked the ratio rather carefully, paid cash for a cast, passed the bar barrier, and left the farm far behind.";
+  const falsePositiveRanges = study.buildParagraphHighlights(
+    [falsePositiveParagraph],
+    [],
+    [{ term: "cite" }, { term: "rate" }, { term: "case" }, { term: "bare" }, { term: "fare" }]
+  );
+  assert.deepStrictEqual(falsePositiveRanges[0], [], "屈折模糊匹配不能误标无关形近词");
+
+  const validInflectionParagraph = "Officials cited the report, rated the proposal, studied the cases, bared the wires, marred the finish, complied quickly, panicked briefly, and watched the flames dying.";
+  const validInflectionRanges = study.buildParagraphHighlights(
+    [validInflectionParagraph],
+    [],
+    [
+      { term: "cite" },
+      { term: "rate" },
+      { term: "case" },
+      { term: "bare" },
+      { term: "mar" },
+      { term: "comply" },
+      { term: "panic" },
+      { term: "die" }
+    ]
+  );
+  assert.deepStrictEqual(
+    validInflectionRanges[0].map((r) => validInflectionParagraph.slice(r.start, r.end)),
+    ["cited", "rated", "cases", "bared", "marred", "complied", "panicked", "dying"]
+  );
+
+  // 退化单动词 head 应排在完整词条模糊匹配之后，并避开高频停用词。
+  const priorityParagraph = "We call it a day before calling off the strike, and they take the bus home.";
+  const priorityRanges = study.buildParagraphHighlights(
+    [priorityParagraph],
+    [],
+    [
+      { term: "call sth off", base: "call off" },
+      { term: "take ... for granted" }
+    ]
+  );
+  assert.deepStrictEqual(
+    priorityRanges[0].map((r) => [r.index, priorityParagraph.slice(r.start, r.end)]),
+    [[0, "calling off"]],
+    "完整词条模糊匹配优先于退化词头，且高频轻动词不单独作为退化词头误标"
+  );
 }
 
 function testRepetitionLoop() {
@@ -222,4 +332,22 @@ function testRepetitionLoop() {
   assert.strictEqual(study.hasRepetitionLoop(LESSON), false);
   assert.strictEqual(study.hasRepetitionLoop("…".repeat(30)), false, "短的重复符号不算复读");
   assert.strictEqual(study.trimRepetitionLoop(LESSON), LESSON);
+
+  // 超过 400 字符乃至超过 1600 字符的长复读必须彻底剥离，不留前半段残余。
+  const ultraLong = `- ==clashes== n. 冲突；冲突事件；${"冲突；".repeat(700)}`;
+  assert.strictEqual(study.hasRepetitionLoop(ultraLong), true);
+  assert.strictEqual(study.trimRepetitionLoop(ultraLong), "- ==clashes== n. 冲突；冲突事件；冲突；");
+
+  // 超过 40 字符的整句/词条复读（上限 120 字符）以及半句截断复读均应检出并裁剪。
+  const sentenceUnit = "The city council decided to delay the library expansion for another year. ";
+  const sentenceLoop = `Intro paragraph.\n${sentenceUnit.repeat(6)}`;
+  assert.strictEqual(study.hasRepetitionLoop(sentenceLoop), true);
+  assert.strictEqual(study.trimRepetitionLoop(sentenceLoop), `Intro paragraph.\n${sentenceUnit.trimEnd()}`);
+
+  const vocabLine = "- ==resilient== [有韧性] /rɪˈzɪliənt/ adj. able to recover quickly from difficulties\n";
+  const vocabLoop = `@@VOCAB\n${vocabLine.repeat(5)}${vocabLine.slice(0, 32)}`;
+  assert.strictEqual(study.hasRepetitionLoop(vocabLoop), true);
+  assert.strictEqual(study.trimRepetitionLoop(vocabLoop), `@@VOCAB\n${vocabLine.trimEnd()}`);
+
+  assert.strictEqual(study.hasRepetitionLoop(`Intro.\n${sentenceUnit.repeat(3)}`), false, "少于 4 次重复不误判为复读死循环");
 }
