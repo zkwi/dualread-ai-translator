@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.14.0
+
+- Reduced scroll, hover, and mutation overhead on deep pages by caching primary column, clipped-ancestor, content-unit, and profile lookups, batching DOM reads before writes, coalescing streamed text updates on `requestAnimationFrame`, and gating viewport fallback scans on real scroll displacement while keeping scrolled-in content fully discovered.
+- Hardened streaming translation and caching: stripped `<think>`/`<thinking>` tags across SSE chunks and non-streaming responses, prevented truncated, thinking-only, or abnormally closed streams from polluting the 30-day cache, added pre-first-delta retry with backoff and Thinking-field fallback, switched translation ports to 60ms delta batching with 20s keepalive pings, serialized cache index mutations with quota eviction and TTL cleanup, and isolated paragraph cache pruning from study lessons.
+- Fixed multi-language detection across Chinese-to-Japanese, high-kanji Japanese-to-Chinese, Simplified/Traditional Chinese, non-English Latin languages, BCP 47 subtags, and non-Latin/CJK Auto-detect scripts; protected inline `<code>`, `<kbd>`, and `translate="no"` spans with placeholders; avoided duplicating nested `<blockquote>`/`<li>`/`<td>` blocks; split oversized non-clipped blocks across chunks; and filtered compact overlay/single-line table cells.
+- Accelerated selection-based AI study mode to display locally numbered paragraphs immediately without waiting for the model to echo `@@ARTICLE` (bumping `STUDY_PROMPT_VERSION` to `3`), improved single-newline paragraph parsing, narrowed fuzzy vocabulary inflection matching to prevent false highlights, denoised article extraction, updated reader sections in place without losing selection or focus, and cleared stale article DOM on blocked states.
+- Fixed readability and UI polish across light/dark modes: restored high contrast on light cards inside dark pages or dark system themes, made page error notices opaque, preserved error-block retry across stop/restart while blocking link/card click propagation, fixed Clear Translations so cleared paragraphs can be translated again, improved multi-line selection card positioning, monotonic `requestId` tracking across service-worker restarts, and HTTP clipboard fallback.
+- Synced settings live across options, popup, and open pages without overwriting popup toggles on options page exit, exposed the custom endpoint field for the Local compatible service preset, improved dark-mode WCAG contrast and popup height/wrapping across all four locales, added 1s live stat polling and `Alt+T` page notices, and expanded layout and E2E regression coverage to 38 matrix pairs with a hard `>= 4.5` contrast gate.
+- Bumped the content script version so pages with 0.13.1 already injected cleanly refresh or reinitialize after the extension update.
+
 ## 0.13.1
 
 - Prevented accidental translation toggles in study mode: only a paragraph's **Tr** button shows or hides its translation. Clicking the article, key sentences, or inline glosses leaves translations unchanged. Updated the hints and documentation in all supported languages.

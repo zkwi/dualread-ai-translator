@@ -73,7 +73,7 @@ Local     http://localhost:8000/v1/chat/completions
 
 Settings are saved automatically. The project does not include or require any developer-owned API key.
 
-The settings page keeps provider, model, API Key, custom endpoint, Thinking controls, and API testing together in **API connection**. The custom endpoint field appears only for the Custom provider. Interface language, prompt, concurrency, and maintenance actions live in the collapsed **Advanced settings** section.
+The settings page keeps provider, model, API Key, custom endpoint, Thinking controls, and API testing together in **API connection**. The custom endpoint field appears for both the Custom and Local compatible service providers. Interface language, prompt, concurrency, and maintenance actions live in the collapsed **Advanced settings** section.
 
 The interface follows the browser language by default and can be changed in Advanced settings, while translation languages remain independent. You can translate English to Simplified Chinese, Japanese to Traditional Chinese, or any other provider-supported direction.
 
