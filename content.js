@@ -48,6 +48,13 @@
     handleScrollOrResize: null,
     handleMouseMove: null,
     handlePopState: null,
+    storageChangeListener: null,
+    uiLanguageSyncToken: 0,
+    latestSelectionRequestId: null,
+    dismissedSelectionRequestIds: new Set(),
+    supersededSelectionRequestIds: new Set(),
+    activeSelectionCardRequestId: null,
+    activeSelectionAnchorRect: null,
     budget: createEmptyBudget(),
     translationVisible: true,
     displayMode: "bilingual",
@@ -572,6 +579,14 @@
   state.runtimeMessageListener = runtimeMessageListener;
   chrome.runtime.onMessage.addListener(runtimeMessageListener);
 
+  const storageChangeListener = (changes, areaName) => {
+    handleStorageChanged(changes, areaName);
+  };
+  if (chrome.storage?.onChanged?.addListener) {
+    state.storageChangeListener = storageChangeListener;
+    chrome.storage.onChanged.addListener(storageChangeListener);
+  }
+
   maybeAutoStartTranslation();
 
   // 生命周期：开始、停止、清理和自动启动。
@@ -679,12 +694,122 @@
     startViewportTracking();
 
     const elements = scanViewport(document, { immediate: true, deferFullScan: true });
+    const recoveredErrorElements = recoverErroredElements(document);
     startDynamicObserver();
     if (options.auto) {
       setAutoStartStatus("started");
     }
 
-    return { ok: true, count: elements.length, stats: state.stats };
+    return { ok: true, count: elements.length + recoveredErrorElements.length, stats: state.stats };
+  }
+
+  function collectErroredElements(root = document) {
+    const scanRoot = getScanRoot(root) || document.body || document.documentElement;
+    if (!scanRoot?.querySelectorAll) return [];
+
+    const costSettings = LLMTranslatorShared.normalizeCostSettings(state.settings);
+    const errored = [];
+    for (const element of scanRoot.querySelectorAll('[data-llm-translator-status="error"]')) {
+      if (!element.isConnected) continue;
+      if (element.closest?.(".llm-bilingual-translation")) continue;
+      if (hasBlockedAncestor(element)) continue;
+      if (!isElementVisible(element)) continue;
+      const text = getTranslationText(element, costSettings);
+      if (!text || shouldSkipCandidateByLanguage(text)) continue;
+      errored.push(element);
+    }
+    return errored;
+  }
+
+  function recoverErroredElements(root = document) {
+    const errored = collectErroredElements(root);
+    if (errored.length === 0) return [];
+    state.stats.scanned += errored.length;
+    processCandidateElements(errored);
+    return errored;
+  }
+
+  function handleStorageChanged(changes, areaName) {
+    if (areaName !== "local" || !changes || typeof changes !== "object") return;
+
+    const defaultSettings = LLMTranslatorShared.DEFAULT_SETTINGS || {};
+    const settingKeys = Object.keys(changes).filter((key) => (
+      Object.prototype.hasOwnProperty.call(defaultSettings, key)
+    ));
+    if (settingKeys.length === 0) return;
+
+    if (state.settings) {
+      const nextSettings = { ...state.settings };
+      for (const key of settingKeys) {
+        const change = changes[key];
+        nextSettings[key] = change?.newValue !== undefined
+          ? change.newValue
+          : defaultSettings[key];
+      }
+      state.settings = nextSettings;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(changes, "displayMode")) {
+      const nextDisplayMode = changes.displayMode?.newValue !== undefined
+        ? changes.displayMode.newValue
+        : defaultSettings.displayMode;
+      setDisplayMode(nextDisplayMode);
+    }
+
+    if (Object.prototype.hasOwnProperty.call(changes, "uiLanguage")) {
+      const nextUiLanguage = changes.uiLanguage?.newValue !== undefined
+        ? changes.uiLanguage.newValue
+        : defaultSettings.uiLanguage;
+      const syncToken = ++state.uiLanguageSyncToken;
+      applyUiLanguageFromSettings({ uiLanguage: nextUiLanguage })
+        .then(() => {
+          if (state.uiLanguageSyncToken === syncToken) {
+            refreshLiveUiLanguageText();
+          }
+        })
+        .catch(() => {});
+    }
+
+    const languageChanged = Object.prototype.hasOwnProperty.call(changes, "sourceLanguage")
+      || Object.prototype.hasOwnProperty.call(changes, "targetLanguage");
+    if (languageChanged && state.active && state.settings) {
+      invalidateCleanTextCache();
+      const pageLanguageContext = refreshPageLanguageContext(state.settings);
+      if (!pageLanguageContext.isTargetLanguagePage) {
+        scheduleViewportScan();
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(changes, "maxConcurrentBatches") && state.active) {
+      pumpTranslationQueue();
+    }
+
+    if ((Object.prototype.hasOwnProperty.call(changes, "maxRequestsPerPage")
+      || Object.prototype.hasOwnProperty.call(changes, "maxCharsPerPage"))
+      && state.active) {
+      scheduleBudgetDeferredReclaim();
+    }
+  }
+
+  function refreshLiveUiLanguageText() {
+    document.querySelectorAll(".llm-bilingual-translation.is-loading").forEach((node) => {
+      node.textContent = t("contentLoading", [], "翻译中...");
+    });
+
+    translationRecordsByKey.forEach((record) => {
+      const node = record.translationNode;
+      if (!node?.isConnected || !node.classList.contains("is-error")) return;
+      if (record.lastErrorKind === "stopped") {
+        node.textContent = t("contentStoppedRetryUnavailable", [], "页面翻译已停止，请重新点击插件的开始翻译。");
+      } else if (record.lastErrorMessage) {
+        node.textContent = t("contentErrorRetry", [record.lastErrorMessage], `翻译失败：${record.lastErrorMessage}（点击重试）`);
+      }
+    });
+
+    const selectionCard = document.querySelector(".llm-bilingual-selection-card");
+    if (selectionCard?.__llmSelectionRequest) {
+      applySelectionCardI18n(selectionCard, selectionCard.__llmSelectionRequest);
+    }
   }
 
   async function maybeAutoStartTranslation() {
@@ -1250,6 +1375,9 @@
 
     if (existingState.runtimeMessageListener) {
       chrome.runtime.onMessage.removeListener(existingState.runtimeMessageListener);
+    }
+    if (existingState.storageChangeListener && chrome.storage?.onChanged?.removeListener) {
+      chrome.storage.onChanged.removeListener(existingState.storageChangeListener);
     }
     if (existingState.observer) existingState.observer.disconnect();
     if (existingState.mutationObserver) existingState.mutationObserver.disconnect();
@@ -3772,10 +3900,15 @@
     const node = ensureTranslationNode(element, record);
     node.className = "llm-bilingual-translation is-error";
     node.textContent = t("contentErrorRetry", [message], `翻译失败：${message}（点击重试）`);
-    node.onclick = () => retryElement(element);
+    node.onclick = (event) => {
+      event?.preventDefault?.();
+      event?.stopPropagation?.();
+      retryElement(element);
+    };
     node.onkeydown = (event) => {
       if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
         event.preventDefault();
+        event.stopPropagation();
         retryElement(element);
       }
     };
@@ -3784,6 +3917,8 @@
     node.setAttribute("aria-busy", "false");
     node.tabIndex = 0;
     record.state = "error";
+    record.lastErrorMessage = message;
+    record.lastErrorKind = "error";
     record.lastSeenAt = Date.now();
     setElementStatus(element, "error");
   }
@@ -3823,9 +3958,12 @@
   async function retryElement(element) {
     try {
       if (!state.active) {
-        const node = ensureTranslationNode(element);
+        const record = getTranslationRecord(element);
+        const node = ensureTranslationNode(element, record);
         node.textContent = t("contentStoppedRetryUnavailable", [], "页面翻译已停止，请重新点击插件的开始翻译。");
-        clearRetryInteraction(node);
+        if (record) {
+          record.lastErrorKind = "stopped";
+        }
         return;
       }
 
@@ -3869,6 +4007,16 @@
         --llm-translator-error-text: #fca5a5;
         --llm-translator-error-bg: rgba(248, 113, 113, 0.13);
       }
+      .llm-bilingual-translation[data-llm-translator-local-theme="light"] {
+        --llm-translator-text: #183153;
+        --llm-translator-bg: rgba(23, 105, 224, 0.065);
+        --llm-translator-border: #1769e0;
+        --llm-translator-outline: rgba(23, 105, 224, 0.11);
+        --llm-translator-loading-text: #53647a;
+        --llm-translator-loading-bg: rgba(148, 163, 184, 0.13);
+        --llm-translator-error-text: #b42318;
+        --llm-translator-error-bg: rgba(180, 35, 24, 0.08);
+      }
       .llm-bilingual-translation[data-llm-translator-local-theme="dark"] {
         --llm-translator-text: #f8fafc;
         --llm-translator-bg: rgba(93, 163, 255, 0.14);
@@ -3908,6 +4056,11 @@
         font-style: normal !important;
         font-weight: 450 !important;
         line-height: 1.68 !important;
+        text-transform: none !important;
+        letter-spacing: normal !important;
+        text-indent: 0 !important;
+        text-decoration: none !important;
+        text-shadow: none !important;
         white-space: pre-wrap !important;
         overflow-wrap: anywhere !important;
         word-break: normal !important;
@@ -3937,7 +4090,7 @@
         display: none !important;
       }
       /* inside/list placement shares the original container, so dimming it would also dim the translation. */
-      :root[data-llm-translator-mode="translation-first"] [data-llm-translator-status="done"][data-llm-translator-placement="after"] {
+      :root[data-llm-translator-mode="translation-first"]:not([data-llm-translator-visibility="hidden"]) [data-llm-translator-status="done"][data-llm-translator-placement="after"] {
         opacity: 0.52 !important;
         transition: opacity 160ms ease !important;
       }
@@ -3947,6 +4100,9 @@
       }
       :root[data-llm-translator-theme="dark"][data-llm-translator-mode="translation-first"] .llm-bilingual-translation.is-done {
         background: rgba(93, 163, 255, 0.19) !important;
+      }
+      :root[data-llm-translator-mode="translation-first"] .llm-bilingual-translation[data-llm-translator-local-theme="light"].is-done {
+        background: rgba(23, 105, 224, 0.1) !important;
       }
       :root[data-llm-translator-mode="translation-first"] .llm-bilingual-translation[data-llm-translator-local-theme="dark"].is-done {
         background: rgba(93, 163, 255, 0.19) !important;
@@ -3975,6 +4131,19 @@
         border-inline-start-color: var(--llm-translator-error-text) !important;
         background: var(--llm-translator-error-bg) !important;
         cursor: pointer !important;
+      }
+      .llm-bilingual-translation.is-error:focus-visible {
+        outline: 2px solid #1769e0 !important;
+        outline-offset: 2px !important;
+      }
+      :root[data-llm-translator-theme="dark"] .llm-bilingual-translation.is-error:focus-visible,
+      .llm-bilingual-translation[data-llm-translator-local-theme="dark"].is-error:focus-visible {
+        outline: 2px solid #93c5fd !important;
+        outline-offset: 2px !important;
+      }
+      :root .llm-bilingual-translation[data-llm-translator-local-theme="light"].is-error:focus-visible {
+        outline: 2px solid #1769e0 !important;
+        outline-offset: 2px !important;
       }
       .llm-bilingual-selection-card {
         position: fixed !important;
@@ -4032,6 +4201,14 @@
       .llm-bilingual-selection-card button:disabled {
         cursor: not-allowed !important;
         opacity: 0.5 !important;
+      }
+      .llm-bilingual-selection-card button:focus-visible {
+        outline: 2px solid #1769e0 !important;
+        outline-offset: 2px !important;
+      }
+      :root[data-llm-translator-theme="dark"] .llm-bilingual-selection-card button:focus-visible {
+        outline: 2px solid #93c5fd !important;
+        outline-offset: 2px !important;
       }
       .llm-bilingual-selection-card__label {
         margin: 0 0 5px 0 !important;
@@ -4114,9 +4291,16 @@
         box-shadow: 0 18px 50px rgba(0, 0, 0, 0.42) !important;
       }
       .llm-bilingual-page-notice.is-error {
-        border-left-color: var(--llm-translator-error-text) !important;
-        background: var(--llm-translator-error-bg) !important;
-        color: var(--llm-translator-error-text) !important;
+        border-color: #fecdd3 !important;
+        border-left-color: #dc2626 !important;
+        background: #fff1f2 !important;
+        color: #991b1b !important;
+      }
+      :root[data-llm-translator-theme="dark"] .llm-bilingual-page-notice.is-error {
+        border-color: #7f1d1d !important;
+        border-left-color: #f87171 !important;
+        background: #3a1114 !important;
+        color: #fecaca !important;
       }
       @media (max-width: 520px) {
         .llm-bilingual-selection-card {
@@ -4164,21 +4348,75 @@
     return showSelectionTranslation(request);
   }
 
+  function normalizeSelectionRequestId(rawId) {
+    if (rawId === undefined || rawId === null || rawId === "") return null;
+    if (typeof rawId === "number") {
+      return Number.isFinite(rawId) ? rawId : null;
+    }
+    const text = String(rawId).trim();
+    if (!text) return null;
+    if (/^\d+$/.test(text)) {
+      const numeric = Number(text);
+      if (Number.isSafeInteger(numeric)) return numeric;
+    }
+    return text;
+  }
+
+  function rememberSelectionRequestId(set, requestId, maxSize = 50) {
+    if (requestId === null) return;
+    set.add(requestId);
+    while (set.size > maxSize) {
+      const oldest = set.values().next().value;
+      set.delete(oldest);
+    }
+  }
+
   function showSelectionTranslation(request) {
+    const requestId = normalizeSelectionRequestId(request?.requestId);
+    if (requestId !== null) {
+      if (state.dismissedSelectionRequestIds.has(requestId)) {
+        return { ok: true, ignored: true, reason: "dismissed" };
+      }
+      if (state.supersededSelectionRequestIds.has(requestId)) {
+        return { ok: true, ignored: true, reason: "stale" };
+      }
+      if (typeof requestId === "number"
+        && typeof state.latestSelectionRequestId === "number"
+        && requestId < state.latestSelectionRequestId) {
+        rememberSelectionRequestId(state.supersededSelectionRequestIds, requestId);
+        return { ok: true, ignored: true, reason: "stale" };
+      }
+      if (state.latestSelectionRequestId !== null && state.latestSelectionRequestId !== requestId) {
+        rememberSelectionRequestId(state.supersededSelectionRequestIds, state.latestSelectionRequestId);
+      }
+      state.latestSelectionRequestId = requestId;
+    }
+
+    const reusableAnchorRect = requestId !== null && requestId === state.activeSelectionCardRequestId
+      ? state.activeSelectionAnchorRect
+      : null;
+    const anchorRect = getSelectionRect() || reusableAnchorRect;
+
     injectStyles();
-    document.querySelectorAll(".llm-bilingual-selection-card").forEach((node) => closeSelectionCard(node));
+    document.querySelectorAll(".llm-bilingual-selection-card").forEach((node) => (
+      closeSelectionCard(node, { userDismissed: false })
+    ));
+
+    state.activeSelectionCardRequestId = requestId;
+    state.activeSelectionAnchorRect = anchorRect;
 
     const isLoading = request.loading === true && !request.error && !request.translatedText;
     const card = document.createElement("section");
     card.className = `llm-bilingual-selection-card${request.error ? " is-error" : ""}${isLoading ? " is-loading" : ""}`;
     card.setAttribute("role", "dialog");
-    card.setAttribute("aria-label", t("selectionCardAria", [], "选中文本翻译"));
+    card.__llmSelectionRequestId = requestId;
+    card.__llmSelectionRequest = { ...request, loading: isLoading };
 
     const header = document.createElement("div");
     header.className = "llm-bilingual-selection-card__header";
 
     const title = document.createElement("span");
-    title.textContent = t("selectionCardTitle", [], "选中文本翻译");
+    title.dataset.role = "title";
 
     const actions = document.createElement("div");
     actions.className = "llm-bilingual-selection-card__actions";
@@ -4186,26 +4424,20 @@
     const copyButton = document.createElement("button");
     copyButton.type = "button";
     copyButton.dataset.action = "copy";
-    copyButton.textContent = t("selectionCopyTranslation", [], "复制译文");
-    copyButton.title = request.translatedText ? t("selectionCopyTranslation", [], "复制译文") : t("selectionNoCopyText", [], "没有可复制的译文");
     copyButton.disabled = !request.translatedText || !!request.error;
-    copyButton.setAttribute("aria-label", copyButton.title);
     copyButton.addEventListener("click", () => copySelectionTranslation(card, request.translatedText || ""));
 
     const closeButton = document.createElement("button");
     closeButton.type = "button";
     closeButton.dataset.action = "close";
-    closeButton.textContent = t("close", [], "关闭");
-    closeButton.title = t("close", [], "关闭");
-    closeButton.setAttribute("aria-label", t("selectionCloseAria", [], "关闭选中文本翻译"));
-    closeButton.addEventListener("click", () => closeSelectionCard(card));
+    closeButton.addEventListener("click", () => closeSelectionCard(card, { userDismissed: true }));
 
     actions.append(copyButton, closeButton);
     header.append(title, actions);
 
     const sourceLabel = document.createElement("div");
     sourceLabel.className = "llm-bilingual-selection-card__label";
-    sourceLabel.textContent = t("selectionSourceLabel", [], "原文");
+    sourceLabel.dataset.role = "source-label";
 
     const source = document.createElement("p");
     source.className = "llm-bilingual-selection-card__source";
@@ -4213,18 +4445,11 @@
 
     const resultLabel = document.createElement("div");
     resultLabel.className = "llm-bilingual-selection-card__label";
-    resultLabel.textContent = request.error ? t("selectionErrorLabel", [], "错误") : (request.notice ? t("selectionNoticeLabel", [], "提示") : t("selectionTranslationLabel", [], "译文"));
+    resultLabel.dataset.role = "result-label";
 
     const result = document.createElement("p");
     result.className = "llm-bilingual-selection-card__result";
     result.setAttribute("aria-busy", isLoading ? "true" : "false");
-    result.textContent = request.error
-      ? t("selectionErrorText", [request.error], `翻译失败：${request.error}`)
-      : (request.notice
-        || request.translatedText
-        || (isLoading
-          ? t("selectionTranslating", [], "正在翻译选中文本...")
-          : t("errorNoTranslationResult", [], "没有获取到译文。")));
 
     const status = document.createElement("p");
     status.className = "llm-bilingual-selection-card__status";
@@ -4232,15 +4457,72 @@
     status.setAttribute("aria-live", "polite");
 
     card.append(header, sourceLabel, source, resultLabel, result, status);
+    applySelectionCardI18n(card, card.__llmSelectionRequest);
     document.documentElement.appendChild(card);
-    positionSelectionCard(card);
+    positionSelectionCard(card, anchorRect);
     installSelectionCardDismissHandlers(card);
 
     return { ok: true };
   }
 
-  function closeSelectionCard(card) {
+  function applySelectionCardI18n(card, request) {
+    const isLoading = request.loading === true && !request.error && !request.translatedText;
+    card.setAttribute("aria-label", t("selectionCardAria", [], "选中文本翻译"));
+
+    const title = card.querySelector("[data-role='title']");
+    if (title) title.textContent = t("selectionCardTitle", [], "选中文本翻译");
+
+    const copyButton = card.querySelector("[data-action='copy']");
+    if (copyButton) {
+      copyButton.textContent = t("selectionCopyTranslation", [], "复制译文");
+      copyButton.title = request.translatedText
+        ? t("selectionCopyTranslation", [], "复制译文")
+        : t("selectionNoCopyText", [], "没有可复制的译文");
+      copyButton.setAttribute("aria-label", copyButton.title);
+    }
+
+    const closeButton = card.querySelector("[data-action='close']");
+    if (closeButton) {
+      closeButton.textContent = t("close", [], "关闭");
+      closeButton.title = t("close", [], "关闭");
+      closeButton.setAttribute("aria-label", t("selectionCloseAria", [], "关闭选中文本翻译"));
+    }
+
+    const sourceLabel = card.querySelector("[data-role='source-label']");
+    if (sourceLabel) sourceLabel.textContent = t("selectionSourceLabel", [], "原文");
+
+    const resultLabel = card.querySelector("[data-role='result-label']");
+    if (resultLabel) {
+      resultLabel.textContent = request.error
+        ? t("selectionErrorLabel", [], "错误")
+        : (request.notice
+          ? t("selectionNoticeLabel", [], "提示")
+          : t("selectionTranslationLabel", [], "译文"));
+    }
+
+    const result = card.querySelector(".llm-bilingual-selection-card__result");
+    if (result) {
+      result.textContent = request.error
+        ? t("selectionErrorText", [request.error], `翻译失败：${request.error}`)
+        : (request.notice
+          || request.translatedText
+          || (isLoading
+            ? t("selectionTranslating", [], "正在翻译选中文本...")
+            : t("errorNoTranslationResult", [], "没有获取到译文。")));
+    }
+  }
+
+  function closeSelectionCard(card, options = {}) {
     if (!card) return;
+    const userDismissed = options.userDismissed !== false;
+    const requestId = normalizeSelectionRequestId(card.__llmSelectionRequestId);
+    if (userDismissed && requestId !== null) {
+      rememberSelectionRequestId(state.dismissedSelectionRequestIds, requestId);
+    }
+    if (userDismissed && (requestId === null || state.activeSelectionCardRequestId === requestId)) {
+      state.activeSelectionCardRequestId = null;
+      state.activeSelectionAnchorRect = null;
+    }
     if (typeof card.__llmTranslatorCleanup === "function") {
       card.__llmTranslatorCleanup();
       card.__llmTranslatorCleanup = null;
@@ -4251,12 +4533,12 @@
   function installSelectionCardDismissHandlers(card) {
     const onKeyDown = (event) => {
       if (event.key === "Escape") {
-        closeSelectionCard(card);
+        closeSelectionCard(card, { userDismissed: true });
       }
     };
     const onPointerDown = (event) => {
       if (!card.contains(event.target)) {
-        closeSelectionCard(card);
+        closeSelectionCard(card, { userDismissed: true });
       }
     };
     const pointerTimer = setTimeout(() => {
@@ -4273,31 +4555,50 @@
     };
   }
 
-  function positionSelectionCard(card) {
-    const rect = getSelectionRect();
+  function positionSelectionCard(card, anchorRect = null) {
+    const rect = anchorRect || getSelectionRect();
     if (!rect) return;
 
     const margin = 12;
     const gap = 8;
+    const minConstrainedHeight = 140;
     const width = card.offsetWidth;
     const height = card.offsetHeight;
     const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
     const viewportHeight = window.innerHeight || document.documentElement.clientHeight;
-    let left = rect.left;
-    let top = rect.bottom + gap;
+    if (width <= 0 || height <= 0 || viewportWidth <= 0 || viewportHeight <= 0) return;
 
-    if (top + height > viewportHeight - margin) {
+    const spaceBelow = viewportHeight - margin - (rect.bottom + gap);
+    const spaceAbove = (rect.top - gap) - margin;
+    let top;
+
+    if (height <= spaceBelow) {
+      top = rect.bottom + gap;
+    } else if (height <= spaceAbove) {
       top = rect.top - height - gap;
+    } else if (spaceBelow >= spaceAbove && spaceBelow >= minConstrainedHeight) {
+      card.style.setProperty("max-height", `${Math.floor(spaceBelow)}px`, "important");
+      top = rect.bottom + gap;
+    } else if (spaceAbove >= minConstrainedHeight) {
+      card.style.setProperty("max-height", `${Math.floor(spaceAbove)}px`, "important");
+      const constrainedHeight = card.offsetHeight;
+      top = Math.max(margin, rect.top - constrainedHeight - gap);
+    } else {
+      const maxUsableHeight = Math.max(minConstrainedHeight, viewportHeight - margin * 2);
+      card.style.setProperty("max-height", `${Math.floor(maxUsableHeight)}px`, "important");
+      const constrainedHeight = card.offsetHeight;
+      const preferredTop = spaceBelow >= spaceAbove ? rect.bottom + gap : rect.top - constrainedHeight - gap;
+      top = Math.max(margin, Math.min(viewportHeight - margin - constrainedHeight, preferredTop));
     }
 
-    if (top < margin || width <= 0 || height <= 0) return;
-
+    let left = rect.left;
     if (left + width > viewportWidth - margin) {
       left = viewportWidth - width - margin;
     }
+    left = Math.max(margin, left);
 
-    card.style.setProperty("left", `${Math.max(margin, Math.round(left))}px`, "important");
-    card.style.setProperty("top", `${Math.max(margin, Math.round(top))}px`, "important");
+    card.style.setProperty("left", `${Math.round(left)}px`, "important");
+    card.style.setProperty("top", `${Math.round(top)}px`, "important");
     card.style.setProperty("right", "auto", "important");
     card.style.setProperty("bottom", "auto", "important");
   }
@@ -4306,34 +4607,148 @@
     const selection = window.getSelection?.();
     if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
 
-    const range = selection.getRangeAt(0);
-    const rect = Array.from(range.getClientRects()).find((item) => item.width > 0 && item.height > 0)
-      || range.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (viewportWidth <= 0 || viewportHeight <= 0) return null;
 
-    return rect;
+    let top = Infinity;
+    let left = Infinity;
+    let right = -Infinity;
+    let bottom = -Infinity;
+
+    for (let index = 0; index < selection.rangeCount; index += 1) {
+      const range = selection.getRangeAt(index);
+      const bounding = range.getBoundingClientRect();
+      if (bounding && bounding.width > 0 && bounding.height > 0) {
+        top = Math.min(top, bounding.top);
+        left = Math.min(left, bounding.left);
+        right = Math.max(right, bounding.right);
+        bottom = Math.max(bottom, bounding.bottom);
+        continue;
+      }
+      for (const item of Array.from(range.getClientRects())) {
+        if (item.width <= 0 || item.height <= 0) continue;
+        top = Math.min(top, item.top);
+        left = Math.min(left, item.left);
+        right = Math.max(right, item.right);
+        bottom = Math.max(bottom, item.bottom);
+      }
+    }
+
+    if (!Number.isFinite(top) || !Number.isFinite(left) || right <= left || bottom <= top) {
+      return null;
+    }
+    if (bottom <= 0 || top >= viewportHeight || right <= 0 || left >= viewportWidth) {
+      return null;
+    }
+
+    const clampedTop = Math.max(0, Math.min(viewportHeight, top));
+    const clampedBottom = Math.max(clampedTop, Math.min(viewportHeight, bottom));
+    const clampedLeft = Math.max(0, Math.min(viewportWidth, left));
+    const clampedRight = Math.max(clampedLeft, Math.min(viewportWidth, right));
+    const width = clampedRight - clampedLeft;
+    const height = clampedBottom - clampedTop;
+    if (width <= 0 || height <= 0) return null;
+
+    return {
+      top: clampedTop,
+      bottom: clampedBottom,
+      left: clampedLeft,
+      right: clampedRight,
+      width,
+      height
+    };
+  }
+
+  async function copyTextToClipboard(text) {
+    if (typeof navigator.clipboard?.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (error) {
+        // 权限拒绝或非安全上下文时降级到离屏 textarea + execCommand("copy")。
+      }
+    }
+
+    return copyTextWithExecCommand(text);
+  }
+
+  function copyTextWithExecCommand(text) {
+    if (typeof document.execCommand !== "function") return false;
+    const host = document.body || document.documentElement;
+    if (!host) return false;
+
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.setAttribute("aria-hidden", "true");
+    textarea.style.cssText = "position:fixed;top:-9999px;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;";
+
+    const activeElement = document.activeElement;
+    const selection = window.getSelection?.();
+    const savedRanges = [];
+    if (selection) {
+      for (let index = 0; index < selection.rangeCount; index += 1) {
+        savedRanges.push(selection.getRangeAt(index).cloneRange());
+      }
+    }
+
+    host.appendChild(textarea);
+    let copied = false;
+    try {
+      textarea.focus({ preventScroll: true });
+      textarea.select();
+      textarea.setSelectionRange(0, textarea.value.length);
+      copied = document.execCommand("copy") === true;
+    } catch (error) {
+      copied = false;
+    } finally {
+      textarea.remove();
+      if (selection) {
+        try {
+          selection.removeAllRanges();
+          savedRanges.forEach((range) => selection.addRange(range));
+        } catch (error) {
+          // 恢复选区失败不影响复制结果。
+        }
+      }
+      if (activeElement && activeElement.isConnected && typeof activeElement.focus === "function") {
+        try {
+          activeElement.focus({ preventScroll: true });
+        } catch (error) {
+          // 忽略焦点恢复错误。
+        }
+      }
+    }
+
+    return copied;
   }
 
   async function copySelectionTranslation(card, text) {
     if (!text) return;
     const status = card.querySelector(".llm-bilingual-selection-card__status");
+    const copyButton = card.querySelector("[data-action='copy']");
+    const copied = await copyTextToClipboard(text);
 
-    try {
-      await navigator.clipboard?.writeText(text);
-      const copyButton = card.querySelector("[data-action='copy']");
+    if (copied) {
       if (copyButton) {
         copyButton.textContent = t("selectionCopied", [], "已复制");
-        if (status) status.textContent = t("selectionCopiedStatus", [], "译文已复制到剪贴板。");
-        setTimeout(() => {
-          if (copyButton.isConnected) copyButton.textContent = t("selectionCopyTranslation", [], "复制译文");
-          if (status?.isConnected) status.textContent = "";
-        }, 1200);
       }
-    } catch (error) {
-      const copyButton = card.querySelector("[data-action='copy']");
-      if (copyButton) copyButton.textContent = t("selectionCopyFailed", [], "复制失败");
-      if (status) status.textContent = t("selectionCopyFailedStatus", [], "复制失败，请手动选择译文复制。");
+      if (status) status.textContent = t("selectionCopiedStatus", [], "译文已复制到剪贴板。");
+      setTimeout(() => {
+        if (copyButton?.isConnected) copyButton.textContent = t("selectionCopyTranslation", [], "复制译文");
+        if (status?.isConnected) status.textContent = "";
+      }, 1200);
+      return;
     }
+
+    if (copyButton) {
+      copyButton.textContent = t("selectionCopyFailed", [], "复制失败");
+      setTimeout(() => {
+        if (copyButton.isConnected) copyButton.textContent = t("selectionCopyTranslation", [], "复制译文");
+      }, 2000);
+    }
+    if (status) status.textContent = t("selectionCopyFailedStatus", [], "复制失败，请手动选择译文复制。");
   }
 
   function setTranslationVisibility(visible) {
@@ -4531,13 +4946,31 @@
     document.documentElement.dataset.llmTranslatorTheme = detectPageTheme();
   }
 
+  function parseColorSchemeTokens(element) {
+    if (!element) return [];
+    const raw = String(window.getComputedStyle(element)?.colorScheme || "").trim().toLowerCase();
+    if (!raw || raw === "normal") return [];
+    return raw.split(/\s+/).filter(Boolean);
+  }
+
   function detectPageTheme() {
     const background = getEffectiveBackgroundColor(document.body) || getEffectiveBackgroundColor(document.documentElement);
-    if (!background) {
-      return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
+    if (background) {
+      return getRgbLuminance(background) < 128 ? "dark" : "light";
     }
 
-    return getRgbLuminance(background) < 128 ? "dark" : "light";
+    const rootTokens = parseColorSchemeTokens(document.documentElement);
+    const bodyTokens = parseColorSchemeTokens(document.body);
+    const schemeTokens = rootTokens.length > 0 ? rootTokens : bodyTokens;
+    const supportsDark = schemeTokens.includes("dark");
+    const supportsLight = schemeTokens.includes("light");
+    if (!supportsDark) {
+      return "light";
+    }
+    if (!supportsLight) {
+      return "dark";
+    }
+    return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
   }
 
   function detectElementTheme(element) {
@@ -4547,8 +4980,10 @@
     }
 
     const textColor = parseCssRgbColor(window.getComputedStyle(element).color);
-    if (textColor && getRgbLuminance(textColor) > 180) {
-      return "dark";
+    if (textColor) {
+      const luminance = getRgbLuminance(textColor);
+      if (luminance > 180) return "dark";
+      if (luminance < 128) return "light";
     }
 
     return document.documentElement.dataset.llmTranslatorTheme || detectPageTheme();
